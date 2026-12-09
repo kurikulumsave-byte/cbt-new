@@ -1,0 +1,6 @@
+{
+  "name": "Aplikasi Ujian CBT",
+  "description": "Aplikasi Ujian Siswa (CBT Pro 2026) berbasis database Supabase dengan multi-user (Admin & Siswa), anti-curang tingkat tinggi, jadwal otomatis aktif, 5 tipe soal termasuk PG Kategori Benar/Salah, serta menu Ujian Susulan ekspor Excel dan PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
