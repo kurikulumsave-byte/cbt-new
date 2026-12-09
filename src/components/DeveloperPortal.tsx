@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { apiFetch } from '../utils/api';
 import {
   ArrowLeft,
@@ -15,15 +15,10 @@ import {
   Database,
   Eye,
   EyeOff,
-  KeyRound,
-  Lock,
-  MessageCircle,
   RefreshCw,
   Save,
-  ShieldCheck,
   Sparkles,
   Terminal,
-  Wrench,
   AlertTriangle
 } from 'lucide-react';
 import { NotificationType } from './Notification';
@@ -48,12 +43,8 @@ export const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   onShowNotification,
   onDatabaseConfigured
 }) => {
-  const [showTokenPrompt, setShowTokenPrompt] = useState(false);
-  const [tokenInput, setTokenInput] = useState('');
-  const [unlocking, setUnlocking] = useState(false);
-  const [unlockError, setUnlockError] = useState('');
-
-  const [setupUnlocked, setSetupUnlocked] = useState(false);
+  const [loadingSql, setLoadingSql] = useState(true);
+  const [sqlLoadError, setSqlLoadError] = useState('');
   const [sqlSchema, setSqlSchema] = useState('');
   const [copiedSql, setCopiedSql] = useState(false);
 
@@ -76,40 +67,31 @@ export const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
 
   const [diagnostics, setDiagnostics] = useState<SchemaDiagnostics | null>(null);
 
-  const handleUnlockSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanToken = tokenInput.replace(/\D/g, '').slice(0, 6);
-    if (cleanToken.length !== 6) {
-      setUnlockError('Masukkan tepat 6 digit angka token dari halaman Legacy.');
-      return;
-    }
-
-    setUnlocking(true);
-    setUnlockError('');
+  const fetchSqlSchema = async () => {
+    setLoadingSql(true);
+    setSqlLoadError('');
     try {
-      const res = await apiFetch('/api/dev/unlock-setup', {
-        method: 'POST',
+      const res = await apiFetch('/api/dev/sql-schema', {
         headers: {
-          'Content-Type': 'application/json',
           'X-Dev-Token': devToken
-        },
-        body: JSON.stringify({ token6Digit: cleanToken })
+        }
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setUnlockError(data.error || 'Token 6 digit tidak valid atau sudah kedaluwarsa.');
+        setSqlLoadError(data.error || 'Sesi Developer tidak valid atau kedaluwarsa.');
         return;
       }
       setSqlSchema(data.sqlSchema || '');
-      setSetupUnlocked(true);
-      setShowTokenPrompt(false);
-      onShowNotification('success', 'Halaman Setup Database berhasil dibuka!');
     } catch {
-      setUnlockError('Gagal terhubung ke server untuk verifikasi token Legacy.');
+      setSqlLoadError('Gagal terhubung ke server untuk memuat halaman Setup.');
     } finally {
-      setUnlocking(false);
+      setLoadingSql(false);
     }
   };
+
+  useEffect(() => {
+    fetchSqlSchema();
+  }, [devToken]);
 
   const handleCopySql = async () => {
     if (!sqlSchema) return;
@@ -218,106 +200,37 @@ export const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
           </button>
         </header>
 
-        {/* STEP 1: LOCKED DEVELOPER GATE -> BUTTON "SETUP" */}
-        {!setupUnlocked ? (
-          <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
-              <div className="space-y-1">
-                <div className="inline-flex items-center gap-2 text-xs font-bold text-amber-400">
-                  <Lock className="w-4 h-4" />
-                  <span>Otorisasi Token Legacy Diperlukan</span>
-                </div>
-                <h2 className="text-base sm:text-lg font-bold text-white font-display">
-                  Inisialisasi &amp; Migrasi Database Aplikasi CBT
-                </h2>
-                <p className="text-xs text-slate-400 leading-relaxed max-w-2xl">
-                  Halaman ini digunakan developer untuk menyiapkan struktur tabel SQL Supabase baru, memuat konfigurasi koneksi 1-kali klik, atau mengganti kredensial database secara manual. Tekan tombol <strong className="text-slate-200">Setup</strong> lalu masukkan token dari admin dev.
-                </p>
-              </div>
-
+        {loadingSql ? (
+          <section className="bg-slate-900 border border-slate-800 rounded-2xl p-10 shadow-xl flex flex-col items-center justify-center gap-3 text-slate-400">
+            <RefreshCw className="w-6 h-6 animate-spin text-blue-400" />
+            <span className="text-xs font-semibold">Memuat halaman Setup Database...</span>
+          </section>
+        ) : sqlLoadError ? (
+          <section className="bg-slate-900 border border-red-900/70 rounded-2xl p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3 text-red-300 text-xs font-medium">
+              <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
+              <span>{sqlLoadError}</span>
+            </div>
+            <div className="flex items-center gap-2">
               <button
-                id="btn-dev-open-setup"
                 type="button"
-                onClick={() => {
-                  setShowTokenPrompt(true);
-                  setUnlockError('');
-                }}
-                className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-black tracking-wide shadow-lg shadow-blue-900/40 transition cursor-pointer shrink-0"
+                onClick={fetchSqlSchema}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition cursor-pointer"
               >
-                <Wrench className="w-4 h-4" />
-                <span>Setup</span>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Muat Ulang</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer"
+              >
+                Kembali ke Login
               </button>
             </div>
-
-            {showTokenPrompt && (
-              <form
-                onSubmit={handleUnlockSetup}
-                className="bg-slate-950/70 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4 max-w-md"
-              >
-                <div className="flex items-center gap-2.5 text-blue-400">
-                  <KeyRound className="w-4 h-4 shrink-0" />
-                  <h3 className="text-sm font-bold text-white">Masukkan Token dari admin dev.</h3>
-                </div>
-                <div className="space-y-2.5">
-                  <p className="text-xs text-slate-400 leading-relaxed">
-                    silahkan mengubungi admin dev. di bawah ini untuk mendapatkan token
-                  </p>
-                  <a
-                    id="btn-wa-admin-dev"
-                    href="https://wa.me/628692777761"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-[11px] font-bold text-emerald-300 transition"
-                  >
-                    <MessageCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>klik untuk wa admin dev</span>
-                  </a>
-                </div>
-
-                <div>
-                  <input
-                    id="input-dev-legacy-token"
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    autoFocus
-                    placeholder="Contoh: 482910"
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    className="w-full px-4 py-3 rounded-xl bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none text-center text-xl font-black font-mono tracking-[0.4em] text-white"
-                  />
-                </div>
-
-                {unlockError && (
-                  <div className="rounded-xl bg-red-950/60 border border-red-800/70 px-3.5 py-2.5 text-xs text-red-300 font-medium flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
-                    <span>{unlockError}</span>
-                  </div>
-                )}
-
-                <div className="flex items-center gap-2.5">
-                  <button
-                    id="btn-dev-verify-token"
-                    type="submit"
-                    disabled={unlocking || tokenInput.length !== 6}
-                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer"
-                  >
-                    {unlocking ? <RefreshCw className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
-                    <span>{unlocking ? 'Memverifikasi...' : 'Buka Halaman Setup'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowTokenPrompt(false)}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                </div>
-              </form>
-            )}
           </section>
         ) : (
-          /* STEP 2: UNLOCKED SETUP WORKSPACE */
+          /* SETUP WORKSPACE */
           <div className="space-y-6">
             {/* Diagnostics Banner if checked */}
             {diagnostics && (

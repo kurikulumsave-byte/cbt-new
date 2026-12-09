@@ -29,7 +29,6 @@ const ENCRYPTED_PATHS = [
   '/api/student/trigger-cheat',
   '/api/admin/database/reset',
   '/api/dev/verify-pin',
-  '/api/dev/unlock-setup',
   '/api/dev/one-click-config',
   '/api/dev/save-supabase-config'
 ];

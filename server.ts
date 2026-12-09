@@ -2053,46 +2053,16 @@ function initSupabaseRealtime() {
   }
 }
 
-// --- DEVELOPER & LEGACY TOKEN SECURITY ENGINE ---
+// --- DEVELOPER SECURITY ENGINE ---
 const DEFAULT_DEV_PIN_SHA256 = '7ed3694099acfd0fdeae51de91e06201528fea8a21ed83f08f6873fcb517e668';
 
 interface DevSession {
   token: string;
-  scope: 'dev' | 'legacy';
-  setupUnlocked: boolean;
   expiresAt: number;
 }
 const devSessions = new Map<string, DevSession>();
 const DEV_SESSION_TTL_MS = 60 * 60 * 1000;
 const devPinAttempts = new Map<string, { count: number; resetAt: number }>();
-
-const legacyTokenState: {
-  code: string;
-  intervalSeconds: number;
-  generatedAt: number;
-  expiresAt: number;
-} = {
-  code: String(crypto.randomInt(100000, 1000000)),
-  intervalSeconds: 300,
-  generatedAt: Date.now(),
-  expiresAt: Date.now() + 300 * 1000
-};
-
-function getOrRotateLegacyToken(forceRotate = false) {
-  const now = Date.now();
-  if (forceRotate || now >= legacyTokenState.expiresAt) {
-    legacyTokenState.code = String(crypto.randomInt(100000, 1000000));
-    legacyTokenState.generatedAt = now;
-    legacyTokenState.expiresAt = now + legacyTokenState.intervalSeconds * 1000;
-  }
-  return {
-    code: legacyTokenState.code,
-    intervalSeconds: legacyTokenState.intervalSeconds,
-    generatedAt: legacyTokenState.generatedAt,
-    expiresAt: legacyTokenState.expiresAt,
-    serverTimeIso: new Date(now).toISOString()
-  };
-}
 
 function verifyDeveloperPin(inputPin: string): boolean {
   const clean = String(inputPin || '').trim();
@@ -5860,8 +5830,8 @@ async function startServer() {
     }
   });
 
-  // --- DEVELOPER & LEGACY CONSOLE API ROUTES ---
-  const getDevSession = (req: Request, requiredScope?: 'dev' | 'legacy'): DevSession | null => {
+  // --- DEVELOPER CONSOLE API ROUTES ---
+  const getDevSession = (req: Request): DevSession | null => {
     const tok = String(req.headers['x-dev-token'] || '').trim();
     if (!tok) return null;
     const sess = devSessions.get(tok);
@@ -5870,7 +5840,6 @@ async function startServer() {
       devSessions.delete(tok);
       return null;
     }
-    if (requiredScope && sess.scope !== requiredScope) return null;
     return sess;
   };
 
@@ -5883,14 +5852,6 @@ async function startServer() {
         success: false,
         error: 'Terlalu banyak percobaan PIN gagal. Tunggu 5 menit sebelum mencoba lagi.'
       });
-    }
-
-    const scope: 'dev' | 'legacy' = req.body?.scope === 'legacy' ? 'legacy' : 'dev';
-    if (scope === 'legacy') {
-      const adminSess = getSessionFromRequest(req);
-      if (!adminSess || adminSess.role !== 'admin') {
-        return res.status(401).json({ success: false, error: 'Akses Legacy hanya untuk Admin aktif.' });
-      }
     }
 
     if (!isOriginValid(req)) {
@@ -5908,90 +5869,23 @@ async function startServer() {
     const token = crypto.randomBytes(24).toString('hex');
     devSessions.set(token, {
       token,
-      scope,
-      setupUnlocked: false,
       expiresAt: now + DEV_SESSION_TTL_MS
     });
-    return res.json({ success: true, devToken: token, scope });
-  });
-
-  app.get('/api/legacy/token', requireAdmin, (req, res) => {
-    const devSess = getDevSession(req, 'legacy');
-    if (!devSess) {
-      return res.status(401).json({ success: false, error: 'Sesi PIN Legacy diperlukan.' });
-    }
-    return res.json({ success: true, ...getOrRotateLegacyToken(false) });
-  });
-
-  app.put('/api/legacy/token-config', requireAdmin, (req, res) => {
-    const devSess = getDevSession(req, 'legacy');
-    if (!devSess) {
-      return res.status(401).json({ success: false, error: 'Sesi PIN Legacy diperlukan.' });
-    }
-    if (!isOriginValid(req)) {
-      return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });
-    }
-
-    const rotateNow = Boolean(req.body?.rotateNow);
-    const reqSec = req.body?.intervalSeconds !== undefined
-      ? Number(req.body.intervalSeconds)
-      : req.body?.intervalMinutes !== undefined
-        ? Number(req.body.intervalMinutes) * 60
-        : undefined;
-
-    if (reqSec !== undefined) {
-      if (!Number.isFinite(reqSec) || reqSec < 15 || reqSec > 3600) {
-        return res.status(400).json({
-          success: false,
-          error: 'Durasi rotasi harus antara 15 detik hingga 60 menit (3600 detik).'
-        });
-      }
-      legacyTokenState.intervalSeconds = Math.round(reqSec);
-      const baseTime = rotateNow ? Date.now() : legacyTokenState.generatedAt;
-      legacyTokenState.expiresAt = Math.max(Date.now() + 5000, baseTime + legacyTokenState.intervalSeconds * 1000);
-    }
-
-    return res.json({ success: true, ...getOrRotateLegacyToken(rotateNow) });
-  });
-
-  app.post('/api/dev/unlock-setup', (req, res) => {
-    const devSess = getDevSession(req, 'dev');
-    if (!devSess) {
-      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
-    }
-    if (!isOriginValid(req)) {
-      return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });
-    }
-
-    const token6Digit = String(req.body?.token6Digit || '').trim();
-    if (!/^\d{6}$/.test(token6Digit)) {
-      return res.status(400).json({ success: false, error: 'Token harus berupa 6 digit angka dari halaman Legacy.' });
-    }
-
-    const currentLegacy = getOrRotateLegacyToken(false);
-    if (!safeCompareStrings(token6Digit, currentLegacy.code)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Token 6 digit tidak cocok atau sudah berganti! Periksa token aktif di Pengaturan > Legacy.'
-      });
-    }
-
-    devSess.setupUnlocked = true;
-    return res.json({ success: true, setupUnlocked: true, sqlSchema: SUPABASE_SETUP_SQL });
+    return res.json({ success: true, devToken: token });
   });
 
   app.get('/api/dev/sql-schema', (req, res) => {
-    const devSess = getDevSession(req, 'dev');
-    if (!devSess || !devSess.setupUnlocked) {
-      return res.status(403).json({ success: false, error: 'Halaman Setup belum dibuka dengan token Legacy.' });
+    const devSess = getDevSession(req);
+    if (!devSess) {
+      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
     }
     return res.json({ success: true, sqlSchema: SUPABASE_SETUP_SQL });
   });
 
   app.post('/api/dev/one-click-config', async (req, res) => {
-    const devSess = getDevSession(req, 'dev');
-    if (!devSess || !devSess.setupUnlocked) {
-      return res.status(403).json({ success: false, error: 'Halaman Setup belum dibuka dengan token Legacy.' });
+    const devSess = getDevSession(req);
+    if (!devSess) {
+      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
     }
     if (!isOriginValid(req)) {
       return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });
@@ -6020,9 +5914,9 @@ async function startServer() {
   });
 
   app.post('/api/dev/save-supabase-config', async (req, res) => {
-    const devSess = getDevSession(req, 'dev');
-    if (!devSess || !devSess.setupUnlocked) {
-      return res.status(403).json({ success: false, error: 'Halaman Setup belum dibuka dengan token Legacy.' });
+    const devSess = getDevSession(req);
+    if (!devSess) {
+      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
     }
     if (!isOriginValid(req)) {
       return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });

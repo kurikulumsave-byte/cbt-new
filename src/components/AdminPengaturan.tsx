@@ -37,7 +37,6 @@ import {
   Mail,
   Pencil
 } from 'lucide-react';
-import { LegacyTokenPanel } from './LegacyTokenPanel';
 
 interface AdminPengaturanProps {
   onShowNotification: (type: 'success' | 'error' | 'info', text: string) => void;
@@ -150,14 +149,6 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
   const [resetPassword, setResetPassword] = useState('');
   const [resetError, setResetError] = useState('');
   const [resettingDb, setResettingDb] = useState(false);
-
-  // Hidden Legacy Token Page States (7 clicks -> PIN verification)
-  const [legacyClickCount, setLegacyClickCount] = useState(0);
-  const [showLegacyPinModal, setShowLegacyPinModal] = useState(false);
-  const [legacyPinInput, setLegacyPinInput] = useState('');
-  const [legacyPinError, setLegacyPinError] = useState('');
-  const [legacyPinLoading, setLegacyPinLoading] = useState(false);
-  const [legacyDevToken, setLegacyDevToken] = useState<string | null>(null);
 
   // Google Sites Embed Helper State
   const [siteUrl, setSiteUrl] = useState<string>(() => {
@@ -1164,16 +1155,6 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
     }
   };
 
-  if (legacyDevToken) {
-    return (
-      <LegacyTokenPanel
-        legacyDevToken={legacyDevToken}
-        onClose={() => setLegacyDevToken(null)}
-        onShowNotification={onShowNotification}
-      />
-    );
-  }
-
   return (
     <div className="space-y-6">
       <div>
@@ -2128,130 +2109,6 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
         </div>,
         document.body
       )}
-
-      {/* Subtle Bottom Trigger for Legacy Page (7 clicks -> PIN) */}
-      <div className="pt-2 flex justify-center">
-        <button
-          id="btn-legacy-trigger"
-          type="button"
-          onClick={() => {
-            const next = legacyClickCount + 1;
-            if (next >= 7) {
-              setLegacyClickCount(0);
-              setLegacyPinInput('');
-              setLegacyPinError('');
-              setShowLegacyPinModal(true);
-            } else {
-              setLegacyClickCount(next);
-            }
-          }}
-          className="text-[10px] font-semibold tracking-wider text-slate-300 hover:text-slate-500 transition cursor-pointer px-2 py-1 rounded"
-        >
-          Legacy
-        </button>
-      </div>
-
-      {/* Legacy PIN Modal */}
-      {showLegacyPinModal &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-[9992] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="legacy-pin-modal-title"
-          >
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm overflow-hidden">
-              <div className="flex items-center justify-between px-5 py-4 bg-slate-900 text-white">
-                <div className="flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-amber-400" />
-                  <h3 id="legacy-pin-modal-title" className="text-sm font-bold font-display">
-                    Buka Halaman Legacy
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => !legacyPinLoading && setShowLegacyPinModal(false)}
-                  className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-                  aria-label="Tutup"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!legacyPinInput.trim()) return;
-                  setLegacyPinLoading(true);
-                  setLegacyPinError('');
-                  try {
-                    const res = await apiFetch('/api/dev/verify-pin', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ pin: legacyPinInput.trim(), scope: 'legacy' })
-                    });
-                    const data = await res.json();
-                    if (!res.ok || !data.success || !data.devToken) {
-                      setLegacyPinError(data.error || 'PIN salah!');
-                      return;
-                    }
-                    setShowLegacyPinModal(false);
-                    setLegacyPinInput('');
-                    setLegacyDevToken(data.devToken);
-                  } catch {
-                    setLegacyPinError('Gagal terhubung ke server untuk memverifikasi PIN.');
-                  } finally {
-                    setLegacyPinLoading(false);
-                  }
-                }}
-                className="p-5 space-y-4"
-              >
-                <div>
-                  <label htmlFor="input-legacy-pin" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Masukkan PIN Legacy
-                  </label>
-                  <input
-                    id="input-legacy-pin"
-                    type="password"
-                    inputMode="numeric"
-                    autoFocus
-                    required
-                    placeholder="••••••"
-                    value={legacyPinInput}
-                    onChange={(e) => setLegacyPinInput(e.target.value)}
-                    disabled={legacyPinLoading}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-blue-600 text-center text-base font-mono tracking-[0.3em]"
-                  />
-                </div>
-                {legacyPinError && (
-                  <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700">
-                    {legacyPinError}
-                  </div>
-                )}
-                <div className="flex justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={legacyPinLoading}
-                    onClick={() => setShowLegacyPinModal(false)}
-                    className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    id="btn-submit-legacy-pin"
-                    type="submit"
-                    disabled={legacyPinLoading}
-                    className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
-                  >
-                    {legacyPinLoading ? 'Memverifikasi...' : 'Buka Legacy'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>,
-          document.body
-        )}
     </div>
   );
 };
