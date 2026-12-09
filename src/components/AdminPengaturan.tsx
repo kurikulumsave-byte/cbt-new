@@ -6,7 +6,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
-import { apiFetch } from '../utils/api';
+import { apiFetch, getApiBaseUrl } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
 import {
   Settings,
@@ -413,6 +413,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
   };
 
   const cleanSiteUrl = (siteUrl || '').trim().replace(/\/+$/, '');
+  const cleanApiBaseUrl = getApiBaseUrl() || cleanSiteUrl;
   const isAiStudioProxyUrl = /:\/\/ais-(pre|dev)-/i.test(cleanSiteUrl);
   const escapeHtmlAttr = (val: string) =>
     val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -971,7 +972,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
 
   <script>
     (function () {
-      var API_BASE = '${cleanSiteUrl}';
+      var API_BASE = '${cleanApiBaseUrl}';
       var serverOffsetMs = 0;
       var allSchedules = [];
       var activeTingkat = 'all';

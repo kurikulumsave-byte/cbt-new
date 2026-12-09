@@ -9,6 +9,8 @@
  * with per-packet random IV, AAD path binding, timestamp, and replay-protection nonce.
  */
 
+import { getApiBaseUrl, resolveApiUrl } from './api';
+
 export interface EncryptedEnvelope {
   encrypted: true;
   alg: 'ECDH-P256-AES-256-GCM';
@@ -27,6 +29,7 @@ interface SessionCipherState {
 
 let activeCipher: SessionCipherState | null = null;
 let handshakeInFlight: Promise<SessionCipherState | null> | null = null;
+let handshakeDisabled = false;
 
 export function isWebCryptoAvailable(): boolean {
   return (
@@ -80,7 +83,7 @@ export function resetTransportCipher() {
 }
 
 async function performHandshake(): Promise<SessionCipherState | null> {
-  if (!isWebCryptoAvailable()) return null;
+  if (!isWebCryptoAvailable() || handshakeDisabled) return null;
   if (activeCipher && Date.now() < activeCipher.expiresAt - 60000) {
     return activeCipher;
   }
@@ -95,18 +98,26 @@ async function performHandshake(): Promise<SessionCipherState | null> {
       );
       const clientPublicJwk = await window.crypto.subtle.exportKey('jwk', clientKeyPair.publicKey);
 
-      const res = await fetch('/api/crypto/handshake', {
+      const res = await fetch(resolveApiUrl('/api/crypto/handshake'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'XMLHttpRequest'
         },
-        credentials: 'same-origin',
+        credentials: getApiBaseUrl() ? 'include' : 'same-origin',
         body: JSON.stringify({ clientPublicJwk })
       });
 
+      if (res.status === 404) {
+        handshakeDisabled = true;
+        return null;
+      }
       if (!res.ok) return null;
       const data = await res.json();
+      if (data?.disabled === true) {
+        handshakeDisabled = true;
+        return null;
+      }
       if (!data?.kid || !data?.serverPublicJwk) return null;
 
       const serverPubKey = await window.crypto.subtle.importKey(

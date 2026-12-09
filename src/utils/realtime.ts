@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { getApiBaseUrl } from './api';
+
 export interface RealtimeEvent {
   type:
     | 'connected'
@@ -36,6 +38,16 @@ class RealtimeManager {
   private shouldStayConnected = false;
   private statusListeners = new Set<(connected: boolean) => void>();
   private _connected = false;
+  private consecutiveFailures = 0;
+  private everConnected = false;
+
+  private isWsDisabled(): boolean {
+    try {
+      return String((import.meta as any)?.env?.VITE_DISABLE_WS || '').toLowerCase() === 'true';
+    } catch {
+      return false;
+    }
+  }
 
   get isConnected(): boolean {
     return this._connected;
@@ -55,7 +67,7 @@ class RealtimeManager {
   }
 
   connect(token: string | null) {
-    if (!token) {
+    if (!token || this.isWsDisabled()) {
       this.disconnect();
       return;
     }
@@ -66,11 +78,12 @@ class RealtimeManager {
 
     this.currentToken = token;
     this.shouldStayConnected = true;
+    this.consecutiveFailures = 0;
     this.openSocket();
   }
 
   private openSocket() {
-    if (!this.shouldStayConnected || !this.currentToken) return;
+    if (!this.shouldStayConnected || !this.currentToken || this.isWsDisabled()) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -86,14 +99,24 @@ class RealtimeManager {
       this.ws = null;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws-cbt?token=${encodeURIComponent(this.currentToken)}`;
+    const apiBase = getApiBaseUrl();
+    let wsUrl: string;
+    if (apiBase) {
+      const parsed = new URL(apiBase);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${wsProto}//${parsed.host}/ws-cbt?token=${encodeURIComponent(this.currentToken)}`;
+    } else {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${protocol}//${window.location.host}/ws-cbt?token=${encodeURIComponent(this.currentToken)}`;
+    }
 
     try {
       const socket = new WebSocket(wsUrl);
       this.ws = socket;
 
       socket.onopen = () => {
+        this.everConnected = true;
+        this.consecutiveFailures = 0;
         this.setConnected(true);
       };
 
@@ -121,10 +144,16 @@ class RealtimeManager {
       socket.onclose = () => {
         this.setConnected(false);
         this.ws = null;
+        this.consecutiveFailures += 1;
+        if (!this.everConnected && this.consecutiveFailures >= 2) {
+          this.shouldStayConnected = false;
+          return;
+        }
         if (this.shouldStayConnected && this.currentToken) {
+          const delayMs = Math.min(15000, 2500 * this.consecutiveFailures);
           this.reconnectTimer = setTimeout(() => {
             this.openSocket();
-          }, 2500);
+          }, delayMs);
         }
       };
     } catch {

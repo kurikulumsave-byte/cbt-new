@@ -12,6 +12,23 @@ import {
 
 let memoryAuthToken: string | null = null;
 
+export function getApiBaseUrl(): string {
+  try {
+    const raw = ((import.meta as any)?.env?.VITE_API_BASE_URL as string | undefined) || '';
+    return raw.trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function resolveApiUrl(pathOrUrl: string): string {
+  const base = getApiBaseUrl();
+  if (base && pathOrUrl.startsWith('/')) {
+    return `${base}${pathOrUrl}`;
+  }
+  return pathOrUrl;
+}
+
 export function setMemoryAuthToken(token: string | null) {
   memoryAuthToken = token;
 }
@@ -129,12 +146,15 @@ export async function apiFetch(input: RequestInfo | URL, init: ApiFetchOptions =
       else userSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
+    const targetUrl = typeof input === 'string' ? resolveApiUrl(input) : input;
+    const isCrossOriginBase = Boolean(getApiBaseUrl());
+
     try {
-      const response = await fetch(input, {
+      const response = await fetch(targetUrl, {
         ...fetchInit,
         headers,
         body: finalBody,
-        credentials: 'same-origin',
+        credentials: isCrossOriginBase ? 'include' : 'same-origin',
         signal: controller ? controller.signal : fetchInit.signal
       });
 

@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { HasilUjian, MataPelajaran, Soal, Siswa } from '../types';
-import { apiFetch } from '../utils/api';
+import { apiFetch, getApiBaseUrl } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
 import * as XLSX from 'xlsx';
 import {
@@ -54,7 +54,8 @@ function extractEssayAnswer(rawAns: any): {
 }
 
 function buildDurableEssayPhotoUrl(hasilId: string, soalId: string, fallbackUrl?: string): string {
-  const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  const apiBase = getApiBaseUrl();
+  const origin = apiBase || (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
   if (hasilId && soalId) {
     return `${origin}/api/public/essay-image/hasil/${encodeURIComponent(hasilId)}/${encodeURIComponent(soalId)}`;
   }

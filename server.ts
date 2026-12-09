@@ -2327,6 +2327,35 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'fullscreen=*');
     next();
   });
+
+  // Cross-origin API support (e.g. InfinityFree static frontend -> Node.js backend)
+  const configuredCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  app.use('/api', (req, res, next) => {
+    const reqOrigin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+    if (reqOrigin && configuredCorsOrigins.length > 0) {
+      const allowAll = configuredCorsOrigins.includes('*');
+      const isAllowed = allowAll || configuredCorsOrigins.includes(reqOrigin);
+      if (isAllowed) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Requested-With, X-CBT-Encrypt, X-CBT-Kid, X-Dev-Token'
+        );
+        res.setHeader('Vary', 'Origin');
+        if (req.method === 'OPTIONS') {
+          return res.sendStatus(204);
+        }
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
