@@ -5,8 +5,9 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { MataPelajaran, Soal, TipeSoal, OpsiPGKategoriItem } from '../types';
+import { MataPelajaran, Soal, TipeSoal, OpsiPGKategoriItem, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import { downloadTemplateSoalExcel, parseSoalExcelFile, ParsedSoalImportResult } from '../utils/soalExcel';
 import { extractImageFromClipboardEvent } from '../utils/clipboardImage';
 import { MathContent } from './MathContent';
@@ -21,11 +22,22 @@ interface AdminInputSoalProps {
 
 export const AdminInputSoal: React.FC<AdminInputSoalProps> = ({ onShowNotification }) => {
   const [mapelList, setMapelList] = useState<MataPelajaran[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [loading, setLoading] = useState(false);
 
   // Persistent inputs (do not reset on successful save)
   const [selectedMapelId, setSelectedMapelId] = useState<string>('');
   const [selectedTingkat, setSelectedTingkat] = useState<string>('10');
+
+  useEffect(() => {
+    fetchMasterTingkat().then(setTingkatList);
+    return subscribeTingkatUpdates(setTingkatList);
+  }, []);
+
+  const tingkatOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, [selectedTingkat], false),
+    [tingkatList, selectedTingkat]
+  );
 
   // Question specifications
   const [noUrut, setNoUrut] = useState<number>(1);
@@ -120,7 +132,7 @@ export const AdminInputSoal: React.FC<AdminInputSoalProps> = ({ onShowNotificati
             `${data.insertedCount} soal berhasil diimpor, namun ${parsed.issues.length} baris dilewati. Lihat rincian alasan & solusi.`
           );
         } else {
-          onShowNotification('success', `${data.insertedCount} soal dari file Excel berhasil diimpor ke Supabase!`);
+          onShowNotification('success', `${data.insertedCount} soal dari file Excel berhasil diimpor ke bank soal!`);
         }
         if (selectedMapelId) fetchNextNoUrut(selectedMapelId);
       } else {
@@ -669,9 +681,9 @@ export const AdminInputSoal: React.FC<AdminInputSoalProps> = ({ onShowNotificati
               className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-600 focus:outline-none focus:border-blue-500"
               disabled
             >
-              <option value="10">Tingkat X</option>
-              <option value="11">Tingkat XI</option>
-              <option value="12">Tingkat XII</option>
+              {tingkatOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
           </div>
         </div>

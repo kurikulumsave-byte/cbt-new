@@ -46,6 +46,10 @@ let supabase: SupabaseClient = createClient(sbConfig.url, sbConfig.key, {
   realtime: { params: { eventsPerSecond: 20 } }
 });
 let activeRealtimeChannel: any = null;
+let realtimeGeneration = 0;
+let realtimeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let realtimeRetryCount = 0;
+const REALTIME_MAX_RETRIES = 2;
 
 // --- CLUSTER-STATELESS SERVER SESSION & ENCRYPTION ENGINE ---
 type UserRole = 'admin' | 'guru' | 'siswa';
@@ -551,6 +555,35 @@ const DEFAULT_WAVE_CONFIG: WaveScheduleConfig = {
 let waveConfigCache: CacheEntry<WaveScheduleConfig> | null = null;
 let waveConfigInFlight: Promise<WaveScheduleConfig> | null = null;
 
+interface SessionSplitConfig {
+  sesiModeAktif: boolean;
+  sesiPembagian: 'otomatis' | 'kelas';
+  sesi1Kelas: string[];
+  sesiKontrolMode: 'manual' | 'jadwal';
+  sesiAktifManual: '1' | '2' | 'semua';
+  sesi1JamMulai: string;
+  sesi1JamSelesai: string;
+  sesi2JamMulai: string;
+  sesi2JamSelesai: string;
+  antreanMuatDanKirimDetik: number;
+}
+
+const DEFAULT_SESSION_SPLIT_CONFIG: SessionSplitConfig = {
+  sesiModeAktif: false,
+  sesiPembagian: 'otomatis',
+  sesi1Kelas: [],
+  sesiKontrolMode: 'manual',
+  sesiAktifManual: '1',
+  sesi1JamMulai: '07:30',
+  sesi1JamSelesai: '09:30',
+  sesi2JamMulai: '10:00',
+  sesi2JamSelesai: '12:00',
+  antreanMuatDanKirimDetik: 10
+};
+
+let sessionSplitCache: CacheEntry<SessionSplitConfig> | null = null;
+let sessionSplitInFlight: Promise<SessionSplitConfig> | null = null;
+
 let mapelCache: CacheEntry<MataPelajaran[]> | null = null;
 let mapelInFlight: Promise<MataPelajaran[]> | null = null;
 
@@ -579,6 +612,7 @@ function invalidateConfigCache() {
 }
 function invalidateWaveConfigCache() {
   waveConfigCache = null;
+  sessionSplitCache = null;
   configCache = null;
 }
 function invalidateMapelCache() {
@@ -1249,6 +1283,305 @@ async function saveWaveConfig(nextCfg: WaveScheduleConfig): Promise<void> {
   invalidateConfigCache();
 }
 
+function normalizeHhmm(val: unknown, fallback: string): string {
+  const s = String(val ?? '').trim();
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s);
+  if (!m) return fallback;
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
+function normalizeSessionSplitConfig(raw: any): SessionSplitConfig {
+  const def = DEFAULT_SESSION_SPLIT_CONFIG;
+  if (!raw || typeof raw !== 'object') return { ...def, sesi1Kelas: [] };
+  const rawKelas = Array.isArray(raw.sesi1Kelas) ? raw.sesi1Kelas : [];
+  const seen = new Set<string>();
+  const sesi1Kelas: string[] = [];
+  for (const item of rawKelas) {
+    const ck = String(item || '').trim();
+    if (ck && !seen.has(ck.toLowerCase())) {
+      seen.add(ck.toLowerCase());
+      sesi1Kelas.push(ck);
+    }
+  }
+  const antrean =
+    raw.antreanMuatDanKirimDetik !== undefined
+      ? Math.max(0, Math.min(30, Math.round(Number(raw.antreanMuatDanKirimDetik) || 0)))
+      : def.antreanMuatDanKirimDetik;
+  return {
+    sesiModeAktif: Boolean(raw.sesiModeAktif),
+    sesiPembagian: raw.sesiPembagian === 'kelas' ? 'kelas' : 'otomatis',
+    sesi1Kelas,
+    sesiKontrolMode: raw.sesiKontrolMode === 'jadwal' ? 'jadwal' : 'manual',
+    sesiAktifManual: raw.sesiAktifManual === '2' || raw.sesiAktifManual === 'semua' ? raw.sesiAktifManual : '1',
+    sesi1JamMulai: normalizeHhmm(raw.sesi1JamMulai, def.sesi1JamMulai),
+    sesi1JamSelesai: normalizeHhmm(raw.sesi1JamSelesai, def.sesi1JamSelesai),
+    sesi2JamMulai: normalizeHhmm(raw.sesi2JamMulai, def.sesi2JamMulai),
+    sesi2JamSelesai: normalizeHhmm(raw.sesi2JamSelesai, def.sesi2JamSelesai),
+    antreanMuatDanKirimDetik: antrean
+  };
+}
+
+async function getCachedSessionSplitConfig(): Promise<SessionSplitConfig> {
+  if (sessionSplitCache && Date.now() < sessionSplitCache.expiresAt) {
+    return sessionSplitCache.data;
+  }
+  if (sessionSplitInFlight) return sessionSplitInFlight;
+  sessionSplitInFlight = (async () => {
+    try {
+      const { data, error } = await supabase.storage.from('cbt-assets').download('system/session-split.json');
+      if (!error && data) {
+        const text = await data.text();
+        const normalized = normalizeSessionSplitConfig(JSON.parse(text));
+        sessionSplitCache = { data: normalized, expiresAt: Date.now() + 30000 };
+        return normalized;
+      }
+    } catch {
+      // File may not exist yet
+    } finally {
+      sessionSplitInFlight = null;
+    }
+    const def = { ...DEFAULT_SESSION_SPLIT_CONFIG, sesi1Kelas: [] };
+    sessionSplitCache = { data: def, expiresAt: Date.now() + 30000 };
+    return def;
+  })();
+  return sessionSplitInFlight;
+}
+
+async function saveSessionSplitConfig(nextCfg: SessionSplitConfig): Promise<SessionSplitConfig> {
+  const normalized = normalizeSessionSplitConfig(nextCfg);
+  const bodyBuf = Buffer.from(JSON.stringify(normalized), 'utf8');
+  const { error } = await supabase.storage
+    .from('cbt-assets')
+    .upload('system/session-split.json', bodyBuf, { contentType: 'application/json', upsert: true });
+  if (error) {
+    console.warn('[SessionSplitConfig] Storage upload warning:', error.message);
+  }
+  sessionSplitCache = { data: normalized, expiresAt: Date.now() + 30000 };
+  invalidateConfigCache();
+  return normalized;
+}
+
+export interface MasterTingkatItem {
+  id_tingkat: string;
+  nama_tingkat: string;
+  urutan: number;
+  status: 'Aktif' | 'Nonaktif';
+}
+
+const DEFAULT_MASTER_TINGKAT: MasterTingkatItem[] = [
+  { id_tingkat: '10', nama_tingkat: 'Kelas X (10)', urutan: 1, status: 'Aktif' },
+  { id_tingkat: '11', nama_tingkat: 'Kelas XI (11)', urutan: 2, status: 'Aktif' },
+  { id_tingkat: '12', nama_tingkat: 'Kelas XII (12)', urutan: 3, status: 'Aktif' }
+];
+
+let masterTingkatCache: { data: MasterTingkatItem[]; expiresAt: number } | null = null;
+let masterTingkatInFlight: Promise<MasterTingkatItem[]> | null = null;
+
+function getTingkatPreset(preset: string): MasterTingkatItem[] {
+  if (preset === 'smk4') {
+    return [
+      { id_tingkat: '10', nama_tingkat: 'Kelas X (10)', urutan: 1, status: 'Aktif' },
+      { id_tingkat: '11', nama_tingkat: 'Kelas XI (11)', urutan: 2, status: 'Aktif' },
+      { id_tingkat: '12', nama_tingkat: 'Kelas XII (12)', urutan: 3, status: 'Aktif' },
+      { id_tingkat: '13', nama_tingkat: 'Kelas XIII (13)', urutan: 4, status: 'Aktif' }
+    ];
+  }
+  if (preset === 'smp') {
+    return [
+      { id_tingkat: '7', nama_tingkat: 'Kelas VII (7)', urutan: 1, status: 'Aktif' },
+      { id_tingkat: '8', nama_tingkat: 'Kelas VIII (8)', urutan: 2, status: 'Aktif' },
+      { id_tingkat: '9', nama_tingkat: 'Kelas IX (9)', urutan: 3, status: 'Aktif' }
+    ];
+  }
+  if (preset === 'sd') {
+    return [1, 2, 3, 4, 5, 6].map((n) => ({
+      id_tingkat: String(n),
+      nama_tingkat: `Kelas ${n}`,
+      urutan: n,
+      status: 'Aktif' as const
+    }));
+  }
+  return DEFAULT_MASTER_TINGKAT.map((x) => ({ ...x }));
+}
+
+function normalizeMasterTingkat(raw: any): MasterTingkatItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_MASTER_TINGKAT.map((x) => ({ ...x }));
+  }
+  const seen = new Set<string>();
+  const out: MasterTingkatItem[] = [];
+  raw.forEach((item: any, idx: number) => {
+    if (!item || typeof item !== 'object') return;
+    const id = String(item.id_tingkat || '').trim().slice(0, 16);
+    if (!id || seen.has(id.toLowerCase())) return;
+    seen.add(id.toLowerCase());
+    const nama = String(item.nama_tingkat || '').trim() || `Tingkat ${id}`;
+    const urutanRaw = Number(item.urutan);
+    const urutan = Number.isFinite(urutanRaw) && urutanRaw >= 1 ? Math.round(urutanRaw) : idx + 1;
+    const status = String(item.status || 'Aktif').trim().toLowerCase() === 'nonaktif' ? 'Nonaktif' : 'Aktif';
+    out.push({ id_tingkat: id, nama_tingkat: nama, urutan, status });
+  });
+  if (out.length === 0) return DEFAULT_MASTER_TINGKAT.map((x) => ({ ...x }));
+  return out.sort((a, b) => a.urutan - b.urutan || a.id_tingkat.localeCompare(b.id_tingkat, 'id', { numeric: true }));
+}
+
+async function getCachedMasterTingkat(): Promise<MasterTingkatItem[]> {
+  if (masterTingkatCache && Date.now() < masterTingkatCache.expiresAt) {
+    return masterTingkatCache.data;
+  }
+  if (masterTingkatInFlight) return masterTingkatInFlight;
+  masterTingkatInFlight = (async () => {
+    try {
+      const { data, error } = await supabase.storage.from('cbt-assets').download('system/master-tingkat.json');
+      if (!error && data) {
+        const text = await data.text();
+        const normalized = normalizeMasterTingkat(JSON.parse(text));
+        masterTingkatCache = { data: normalized, expiresAt: Date.now() + 30000 };
+        return normalized;
+      }
+    } catch {
+      // Ignore missing storage file on first run
+    } finally {
+      masterTingkatInFlight = null;
+    }
+    const def = DEFAULT_MASTER_TINGKAT.map((x) => ({ ...x }));
+    masterTingkatCache = { data: def, expiresAt: Date.now() + 30000 };
+    return def;
+  })();
+  return masterTingkatInFlight;
+}
+
+async function saveMasterTingkat(list: MasterTingkatItem[]): Promise<MasterTingkatItem[]> {
+  const normalized = normalizeMasterTingkat(list);
+  const bodyBuf = Buffer.from(JSON.stringify(normalized), 'utf8');
+  const { error } = await supabase.storage
+    .from('cbt-assets')
+    .upload('system/master-tingkat.json', bodyBuf, { contentType: 'application/json', upsert: true });
+  if (error) {
+    console.warn('[MasterTingkat] Storage upload warning:', error.message);
+  }
+  masterTingkatCache = { data: normalized, expiresAt: Date.now() + 30000 };
+  return normalized;
+}
+
+function hhmmToMinutes(hhmm: string, fallback: number): number {
+  const m = /^(\d{2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return fallback;
+  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+}
+
+function resolveStudentSessionAccess(
+  siswa: Pick<Siswa, 'NIS' | 'kelas'>,
+  allSiswas: Pick<Siswa, 'NIS' | 'kelas'>[],
+  ssRaw: SessionSplitConfig
+): {
+  sesiModeAktif: boolean;
+  sessionNumber: 1 | 2;
+  allowed: boolean;
+  activeLabel: string;
+  windowLabel: string;
+  reason: string;
+} {
+  const ss = normalizeSessionSplitConfig(ssRaw);
+  const nis = String(siswa.NIS || '');
+  const kelas = String(siswa.kelas || '').trim();
+
+  let sessionNumber: 1 | 2 = 1;
+  if (ss.sesiPembagian === 'kelas' && ss.sesi1Kelas.length > 0) {
+    const lowerSet = new Set(ss.sesi1Kelas.map((k) => k.toLowerCase()));
+    sessionNumber = kelas && lowerSet.has(kelas.toLowerCase()) ? 1 : 2;
+  } else {
+    const uniqueClasses = Array.from(
+      new Set(allSiswas.map((s) => String(s.kelas || '').trim()).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' }));
+
+    if (uniqueClasses.length >= 2 && kelas) {
+      const half = Math.ceil(uniqueClasses.length / 2);
+      const idx = uniqueClasses.findIndex((c) => c.toLowerCase() === kelas.toLowerCase());
+      sessionNumber = idx >= half ? 2 : 1;
+    } else if (allSiswas.length >= 2) {
+      const sortedNis = [...allSiswas].map((s) => String(s.NIS)).sort((a, b) => a.localeCompare(b));
+      const halfNis = Math.ceil(sortedNis.length / 2);
+      const idxNis = sortedNis.indexOf(nis);
+      sessionNumber = idxNis >= halfNis ? 2 : 1;
+    }
+  }
+
+  const myWindow =
+    sessionNumber === 1
+      ? `${ss.sesi1JamMulai} - ${ss.sesi1JamSelesai} WIB`
+      : `${ss.sesi2JamMulai} - ${ss.sesi2JamSelesai} WIB`;
+
+  if (!ss.sesiModeAktif) {
+    return {
+      sesiModeAktif: false,
+      sessionNumber,
+      allowed: true,
+      activeLabel: 'Semua Sesi',
+      windowLabel: 'Tanpa Pembatasan Sesi',
+      reason: ''
+    };
+  }
+
+  if (ss.sesiKontrolMode === 'manual') {
+    if (ss.sesiAktifManual === 'semua') {
+      return {
+        sesiModeAktif: true,
+        sessionNumber,
+        allowed: true,
+        activeLabel: 'Sesi 1 & 2 Dibuka',
+        windowLabel: myWindow,
+        reason: ''
+      };
+    }
+    const activeNum: 1 | 2 = ss.sesiAktifManual === '2' ? 2 : 1;
+    const allowed = sessionNumber === activeNum;
+    return {
+      sesiModeAktif: true,
+      sessionNumber,
+      allowed,
+      activeLabel: `Sesi ${activeNum} Aktif`,
+      windowLabel: myWindow,
+      reason: allowed
+        ? ''
+        : `Saat ini ujian sedang dibuka khusus Sesi ${activeNum}. Akun Anda (Kelas ${kelas}) terdaftar di Sesi ${sessionNumber}. Silakan login kembali saat Sesi ${sessionNumber} dibuka oleh proktor.`
+    };
+  }
+
+  const wibDate = new Date(Date.now() + 7 * 3600 * 1000);
+  const nowMins = wibDate.getUTCHours() * 60 + wibDate.getUTCMinutes();
+  const nowClock = `${String(wibDate.getUTCHours()).padStart(2, '0')}:${String(wibDate.getUTCMinutes()).padStart(2, '0')}`;
+
+  const s1Start = hhmmToMinutes(ss.sesi1JamMulai, 450);
+  const s1End = hhmmToMinutes(ss.sesi1JamSelesai, 570);
+  const s2Start = hhmmToMinutes(ss.sesi2JamMulai, 600);
+  const s2End = hhmmToMinutes(ss.sesi2JamSelesai, 720);
+
+  const inS1 = s1End >= s1Start ? nowMins >= s1Start && nowMins <= s1End : nowMins >= s1Start || nowMins <= s1End;
+  const inS2 = s2End >= s2Start ? nowMins >= s2Start && nowMins <= s2End : nowMins >= s2Start || nowMins <= s2End;
+
+  const activeLabel =
+    inS1 && inS2
+      ? 'Sesi 1 & 2 Berjalan'
+      : inS1
+        ? 'Jadwal Sesi 1 Aktif'
+        : inS2
+          ? 'Jadwal Sesi 2 Aktif'
+          : 'Di Luar Jam Sesi';
+
+  const allowed = sessionNumber === 1 ? inS1 : inS2;
+  return {
+    sesiModeAktif: true,
+    sessionNumber,
+    allowed,
+    activeLabel,
+    windowLabel: myWindow,
+    reason: allowed
+      ? ''
+      : `Akun Anda (Kelas ${kelas}) terdaftar pada Sesi ${sessionNumber} (jadwal ${myWindow}). Saat ini pukul ${nowClock} WIB sehingga akses login & muat soal Sesi ${sessionNumber} belum dibuka atau sudah selesai.`
+  };
+}
+
 interface StoredAccountCredential {
   username: string;
   passwordHash: string;
@@ -1560,9 +1893,10 @@ async function getCachedConfig(): Promise<Pengaturan> {
   if (configInFlight) return configInFlight;
   configInFlight = (async () => {
     try {
-      const [{ data, error }, waveCfg] = await Promise.all([
+      const [{ data, error }, waveCfg, sessionSplitCfg] = await Promise.all([
         runReadWithRetry(async () => supabase.from('config').select('*').eq('id', 1).maybeSingle()),
-        getCachedWaveConfig()
+        getCachedWaveConfig(),
+        getCachedSessionSplitConfig()
       ]);
       if (error) throw error;
       const mapped: Pengaturan = {
@@ -1570,7 +1904,8 @@ async function getCachedConfig(): Promise<Pengaturan> {
         gelombangAktif: waveCfg.gelombangAktif,
         gelombangJedaMenit: waveCfg.jedaMenit,
         gelombangJumlah: waveCfg.jumlahGelombang,
-        gelombangOffsetJenjangMenit: waveCfg.offsetJenjangMenit
+        gelombangOffsetJenjangMenit: waveCfg.offsetJenjangMenit,
+        ...sessionSplitCfg
       };
       configCache = { data: mapped, expiresAt: Date.now() + 60000 };
       return mapped;
@@ -1969,10 +2304,23 @@ function calculateExamScore(questions: Soal[], studentAnswers: Record<string, an
 }
 
 // --- SUPABASE REALTIME SUBSCRIPTION ---
-function initSupabaseRealtime() {
+function stopSupabaseRealtimeRetry() {
+  if (realtimeRetryTimer) {
+    clearTimeout(realtimeRetryTimer);
+    realtimeRetryTimer = null;
+  }
+}
+
+function initSupabaseRealtime(resetAttempts = true) {
+  if (resetAttempts) {
+    realtimeRetryCount = 0;
+  }
+  stopSupabaseRealtimeRetry();
+  const gen = ++realtimeGeneration;
+
   try {
     const channel = supabase
-      .channel('cbt-db-realtime')
+      .channel(`cbt-db-realtime-${gen}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'config' }, () => {
         invalidateConfigCache();
         broadcastRealtime({ type: 'db:config', table: 'config' }, 'all');
@@ -2043,279 +2391,50 @@ function initSupabaseRealtime() {
         broadcastRealtime({ type: 'db:sesi', table: 'sesi_ujian', nis, mapelId }, 'staff');
       })
       .subscribe((status) => {
-        console.log(`[Supabase Realtime] Status: ${status}`);
+        if (gen !== realtimeGeneration) return;
+
+        if (status === 'SUBSCRIBED') {
+          realtimeRetryCount = 0;
+          console.log('[Supabase Realtime] Tersambung.');
+          return;
+        }
+
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          try {
+            supabase.removeChannel(channel).catch(() => {});
+          } catch {
+            // Ignore cleanup failure
+          }
+          if (activeRealtimeChannel === channel) {
+            activeRealtimeChannel = null;
+          }
+
+          if (realtimeRetryCount < REALTIME_MAX_RETRIES) {
+            realtimeRetryCount += 1;
+            const delayMs = 15000 * realtimeRetryCount;
+            stopSupabaseRealtimeRetry();
+            realtimeRetryTimer = setTimeout(() => {
+              realtimeRetryTimer = null;
+              if (gen === realtimeGeneration) {
+                activeRealtimeChannel = initSupabaseRealtime(false);
+              }
+            }, delayMs);
+            if (typeof realtimeRetryTimer.unref === 'function') {
+              realtimeRetryTimer.unref();
+            }
+          } else {
+            console.log(
+              '[Realtime Sync] Menggunakan WebSocket internal server (Supabase postgres_changes tidak aktif).'
+            );
+          }
+        }
       });
 
     return channel;
   } catch (err) {
-    console.warn('[Supabase Realtime] Gagal inisialisasi listener:', err);
+    console.warn('[Realtime Sync] Fallback ke WebSocket internal server:', err);
     return null;
   }
-}
-
-// --- DEVELOPER SECURITY ENGINE ---
-const DEFAULT_DEV_PIN_SHA256 = '7ed3694099acfd0fdeae51de91e06201528fea8a21ed83f08f6873fcb517e668';
-
-interface DevSession {
-  token: string;
-  expiresAt: number;
-}
-const devSessions = new Map<string, DevSession>();
-const DEV_SESSION_TTL_MS = 60 * 60 * 1000;
-const devPinAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function verifyDeveloperPin(inputPin: string): boolean {
-  const clean = String(inputPin || '').trim();
-  if (!clean) return false;
-  const envPin = process.env.DEVELOPER_PIN?.trim();
-  if (envPin) {
-    return safeCompareStrings(clean, envPin);
-  }
-  const inputBuf = crypto.createHash('sha256').update(clean, 'utf8').digest();
-  const expectedBuf = Buffer.from(DEFAULT_DEV_PIN_SHA256, 'hex');
-  return inputBuf.length === expectedBuf.length && crypto.timingSafeEqual(inputBuf, expectedBuf);
-}
-
-function validateSafeSupabaseUrl(rawUrl: string): { ok: true; cleanUrl: string } | { ok: false; error: string } {
-  try {
-    const parsed = new URL(String(rawUrl || '').trim());
-    if (parsed.protocol !== 'https:') {
-      return { ok: false, error: 'URL Supabase wajib menggunakan protokol HTTPS.' };
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      !host ||
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      return { ok: false, error: 'Hostname URL Supabase tidak valid atau mengarah ke alamat lokal/privat.' };
-    }
-    return { ok: true, cleanUrl: parsed.origin };
-  } catch {
-    return { ok: false, error: 'Format URL Supabase tidak valid (contoh: https://xxxx.supabase.co).' };
-  }
-}
-
-const SUPABASE_SETUP_SQL = `-- =====================================================================
--- CBT PRO 2026 - SKRIP SETUP DATABASE SUPABASE LENGKAP
--- Jalankan seluruh skrip ini di Supabase -> SQL Editor -> New Query
--- =====================================================================
-
-CREATE TABLE IF NOT EXISTS public.config (
-  id INTEGER PRIMARY KEY DEFAULT 1,
-  nama_sekolah TEXT NOT NULL DEFAULT 'SMK NEGERI INDONESIA',
-  judul_kegiatan TEXT NOT NULL DEFAULT 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT',
-  logo_id TEXT DEFAULT '',
-  anti_cheat TEXT NOT NULL DEFAULT 'On',
-  fullscreen TEXT NOT NULL DEFAULT 'On',
-  tampil_nilai TEXT NOT NULL DEFAULT 'Off',
-  auto_submit_exit TEXT NOT NULL DEFAULT 'Off',
-  updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-INSERT INTO public.config (id, nama_sekolah, judul_kegiatan)
-VALUES (1, 'SMK NEGERI INDONESIA', 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT')
-ON CONFLICT (id) DO NOTHING;
-
-CREATE TABLE IF NOT EXISTS public.siswa (
-  nis TEXT PRIMARY KEY,
-  nama TEXT NOT NULL,
-  kelas TEXT NOT NULL,
-  tingkat TEXT NOT NULL DEFAULT '10',
-  konsentrasi TEXT NOT NULL DEFAULT 'Umum',
-  status_blokir TEXT NOT NULL DEFAULT '',
-  pelanggaran INTEGER NOT NULL DEFAULT 0,
-  password_hash TEXT NOT NULL DEFAULT '',
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_siswa_tingkat_kelas ON public.siswa (tingkat, kelas);
-
-CREATE TABLE IF NOT EXISTS public.mapel (
-  id_mapel TEXT PRIMARY KEY,
-  nama_mapel TEXT NOT NULL,
-  tingkat TEXT NOT NULL DEFAULT '10',
-  status_aktif TEXT NOT NULL DEFAULT 'Tidak Aktif',
-  jadwal TEXT DEFAULT '',
-  jadwal_selesai TEXT DEFAULT '',
-  auto_jadwal TEXT NOT NULL DEFAULT 'Manual',
-  durasi INTEGER NOT NULL DEFAULT 60,
-  acak_soal TEXT NOT NULL DEFAULT 'Acak',
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_mapel_tingkat_aktif ON public.mapel (tingkat, status_aktif);
-
-CREATE TABLE IF NOT EXISTS public.soal (
-  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  no_urut INTEGER NOT NULL DEFAULT 1,
-  id_mapel TEXT NOT NULL,
-  tingkat TEXT NOT NULL DEFAULT '10',
-  tipe TEXT NOT NULL DEFAULT 'Pilihan Ganda',
-  pertanyaan TEXT NOT NULL,
-  opsi JSONB NOT NULL DEFAULT '{}'::jsonb,
-  kunci TEXT NOT NULL DEFAULT '',
-  bobot INTEGER NOT NULL DEFAULT 1,
-  gambar TEXT DEFAULT '',
-  created_at TIMESTAMPTZ DEFAULT NOW(),
-  updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_soal_mapel_nourut ON public.soal (id_mapel, no_urut, id);
-
-CREATE TABLE IF NOT EXISTS public.sesi_ujian (
-  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  nis TEXT NOT NULL,
-  id_mapel TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'Sedang Mengerjakan',
-  waktu_mulai TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  waktu_selesai TIMESTAMPTZ,
-  CONSTRAINT uq_sesi_nis_mapel UNIQUE (nis, id_mapel)
-);
-CREATE INDEX IF NOT EXISTS idx_sesi_mapel_status ON public.sesi_ujian (id_mapel, status);
-
-CREATE TABLE IF NOT EXISTS public.hasil (
-  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  nis TEXT NOT NULL,
-  nama TEXT NOT NULL,
-  kelas TEXT NOT NULL,
-  tingkat TEXT NOT NULL,
-  id_mapel TEXT NOT NULL,
-  skor NUMERIC NOT NULL DEFAULT 0,
-  waktu_selesai TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  jawaban_detail JSONB NOT NULL DEFAULT '{}'::jsonb
-);
-CREATE INDEX IF NOT EXISTS idx_hasil_nis_mapel ON public.hasil (nis, id_mapel);
-CREATE INDEX IF NOT EXISTS idx_hasil_waktu ON public.hasil (waktu_selesai DESC);
-
--- Bucket penyimpanan foto jawaban esai & konfigurasi gelombang masuk
-INSERT INTO storage.buckets (id, name, public)
-VALUES ('cbt-assets', 'cbt-assets', false)
-ON CONFLICT (id) DO NOTHING;
-
--- RPC Login Siswa (verifikasi password atau default NIS jika password_hash kosong)
-CREATE OR REPLACE FUNCTION public.verify_student_login(p_nis TEXT, p_password TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-AS $$
-DECLARE
-  v_row public.siswa%ROWTYPE;
-BEGIN
-  SELECT * INTO v_row FROM public.siswa WHERE nis = TRIM(p_nis) LIMIT 1;
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('success', false);
-  END IF;
-
-  IF COALESCE(v_row.password_hash, '') = '' THEN
-    IF TRIM(p_password) = v_row.nis THEN
-      RETURN jsonb_build_object(
-        'success', true,
-        'userData', jsonb_build_object(
-          'nis', v_row.nis,
-          'nama', v_row.nama,
-          'kelas', v_row.kelas,
-          'tingkat', v_row.tingkat,
-          'konsentrasi', v_row.konsentrasi
-        )
-      );
-    END IF;
-  ELSE
-    IF TRIM(p_password) = v_row.password_hash THEN
-      RETURN jsonb_build_object(
-        'success', true,
-        'userData', jsonb_build_object(
-          'nis', v_row.nis,
-          'nama', v_row.nama,
-          'kelas', v_row.kelas,
-          'tingkat', v_row.tingkat,
-          'konsentrasi', v_row.konsentrasi
-        )
-      );
-    END IF;
-  END IF;
-
-  RETURN jsonb_build_object('success', false);
-END;
-$$;
-
--- Aktifkan Realtime Publication untuk sinkronisasi otomatis server CBT
-DO $$
-BEGIN
-  ALTER TABLE public.config REPLICA IDENTITY FULL;
-  ALTER TABLE public.mapel REPLICA IDENTITY FULL;
-  ALTER TABLE public.soal REPLICA IDENTITY FULL;
-  ALTER TABLE public.siswa REPLICA IDENTITY FULL;
-  ALTER TABLE public.hasil REPLICA IDENTITY FULL;
-  ALTER TABLE public.sesi_ujian REPLICA IDENTITY FULL;
-EXCEPTION WHEN OTHERS THEN NULL;
-END $$;
-
-DO $$
-DECLARE
-  tbl TEXT;
-BEGIN
-  FOREACH tbl IN ARRAY ARRAY['config', 'mapel', 'soal', 'siswa', 'hasil', 'sesi_ujian']
-  LOOP
-    BEGIN
-      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
-    EXCEPTION WHEN duplicate_object THEN NULL;
-    END;
-  END LOOP;
-END $$;
-`;
-
-async function inspectSupabaseSchemaHealth(client: SupabaseClient) {
-  const requiredTables = ['config', 'siswa', 'mapel', 'soal', 'sesi_ujian', 'hasil'];
-  const missingTables: string[] = [];
-  for (const t of requiredTables) {
-    const { error } = await client.from(t).select('*', { head: true, count: 'exact' });
-    if (error && /does not exist|relation .* not|schema cache/i.test(error.message || '')) {
-      missingTables.push(t);
-    }
-  }
-
-  let bucketReady = false;
-  try {
-    const { data: buckets } = await client.storage.listBuckets();
-    if (buckets?.some((b) => b.id === 'cbt-assets' || b.name === 'cbt-assets')) {
-      bucketReady = true;
-    } else {
-      const { error: createBucketErr } = await client.storage.createBucket('cbt-assets', { public: false });
-      bucketReady = !createBucketErr;
-    }
-  } catch {
-    bucketReady = false;
-  }
-
-  if (!missingTables.includes('config')) {
-    try {
-      const { data: existingCfg } = await client.from('config').select('id').eq('id', 1).maybeSingle();
-      if (!existingCfg) {
-        await client.from('config').upsert({
-          id: 1,
-          nama_sekolah: 'SMK NEGERI INDONESIA',
-          judul_kegiatan: 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT'
-        });
-      }
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  return {
-    connected: true,
-    tablesReady: missingTables.length === 0,
-    missingTables,
-    bucketReady
-  };
 }
 
 async function startServer() {
@@ -2328,7 +2447,7 @@ async function startServer() {
     next();
   });
 
-  // Cross-origin API support (e.g. InfinityFree static frontend -> Node.js backend)
+  // Cross-origin API support (opsional jika frontend & backend berbeda domain/subdomain)
   const configuredCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
@@ -2750,7 +2869,16 @@ async function startServer() {
             ...(nextRetryPass ? { retryPassToken: nextRetryPass } : {})
           });
         }
-        return issueSession('siswa', stuRes.user);
+        const [sessionSplitCfg, allSiswas] = await Promise.all([getCachedSessionSplitConfig(), fetchAllSiswa()]);
+        const sessAccess = resolveStudentSessionAccess(stuRes.user, allSiswas, sessionSplitCfg);
+        if (!sessAccess.allowed) {
+          return res.status(403).json({
+            success: false,
+            message: sessAccess.reason,
+            sessionInfo: sessAccess
+          });
+        }
+        return issueSession('siswa', { ...stuRes.user, sessionInfo: sessAccess });
       };
 
       // Explicit role compatibility (Admin & Guru always bypass student queue)
@@ -2839,6 +2967,15 @@ async function startServer() {
       res.json(cfg);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/public/tingkat', async (_req, res) => {
+    try {
+      const list = await getCachedMasterTingkat();
+      res.json({ success: true, data: list });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 
@@ -3063,6 +3200,27 @@ async function startServer() {
         });
       }
 
+      if (
+        body.sesiModeAktif !== undefined ||
+        body.sesiPembagian !== undefined ||
+        body.sesi1Kelas !== undefined ||
+        body.sesiKontrolMode !== undefined ||
+        body.sesiAktifManual !== undefined ||
+        body.sesi1JamMulai !== undefined ||
+        body.sesi1JamSelesai !== undefined ||
+        body.sesi2JamMulai !== undefined ||
+        body.sesi2JamSelesai !== undefined ||
+        body.antreanMuatDanKirimDetik !== undefined
+      ) {
+        const curSplit = await getCachedSessionSplitConfig();
+        await saveSessionSplitConfig(
+          normalizeSessionSplitConfig({
+            ...curSplit,
+            ...body
+          })
+        );
+      }
+
       invalidateConfigCache();
       broadcastRealtime({ type: 'db:config', table: 'config' }, 'all');
 
@@ -3188,6 +3346,21 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/download-hosting-zip', requireAdmin, (req, res) => {
+    const type = String(req.query.type || 'update').toLowerCase() === 'full' ? 'full' : 'update';
+    const fileName = type === 'full' ? 'cbt-public_html.zip' : 'cbt-update-hosting.zip';
+    const zipPath = path.resolve(process.cwd(), fileName);
+    if (!fs.existsSync(zipPath)) {
+      return res.status(404).json({
+        success: false,
+        error: `Arsip ${fileName} belum tersedia. Jalankan build paket hosting terlebih dahulu.`
+      });
+    }
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    return res.sendFile(zipPath);
+  });
+
   app.get('/api/admin/db-stats', requireAdmin, async (_req, res) => {
     try {
       const [
@@ -3304,6 +3477,10 @@ async function startServer() {
           ? 'perhatian'
           : 'optimal';
 
+      const availableClasses = Array.from(
+        new Set(siswaList.map((s) => String(s.kelas || '').trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' }));
+
       const notes: string[] = [];
       if (soalWithImagesCount > 0) {
         notes.push(
@@ -3319,10 +3496,10 @@ async function startServer() {
       }
       if (draftsBucket.files > 0 || essayBucket.files > 0) {
         notes.push(
-          `Storage cbt-assets menampung ${draftsBucket.files} draf sesi aktif & ${essayBucket.files} foto jawaban esai.`
+          `Penyimpanan berkas menampung ${draftsBucket.files} draf sesi aktif & ${essayBucket.files} foto jawaban esai.`
         );
       } else {
-        notes.push('Estimasi kuota mengacu pada batas Supabase Free Tier (500 MB Database & 1 GB Storage).');
+        notes.push('Estimasi kuota kapasitas basis data & ruang penyimpanan berkas aktif aplikasi CBT.');
       }
 
       res.json({
@@ -3333,6 +3510,7 @@ async function startServer() {
         soal: soalList.length,
         hasil: hasilRows.length,
         sesiAktif: sesiRows.length,
+        availableClasses,
         memory: {
           dbUsedBytes,
           dbQuotaBytes,
@@ -3981,6 +4159,170 @@ async function startServer() {
     }
   });
 
+  // --- ADMIN MASTER TINGKAT CRUD ---
+  const buildAdminTingkatPayload = async () => {
+    const [list, allSiswa, allMapel, allSoal] = await Promise.all([
+      getCachedMasterTingkat(),
+      fetchAllSiswa(),
+      fetchAllMapel(),
+      fetchAllSoal()
+    ]);
+
+    const siswaCounts: Record<string, number> = {};
+    const mapelCounts: Record<string, number> = {};
+    const soalCounts: Record<string, number> = {};
+
+    for (const s of allSiswa) {
+      const k = String(s.tingkat || '');
+      if (k) siswaCounts[k] = (siswaCounts[k] || 0) + 1;
+    }
+    for (const m of allMapel) {
+      const k = String(m.tingkat || '');
+      if (k) mapelCounts[k] = (mapelCounts[k] || 0) + 1;
+    }
+    for (const q of allSoal) {
+      const k = String(q.tingkat || '');
+      if (k) soalCounts[k] = (soalCounts[k] || 0) + 1;
+    }
+
+    const knownLower = new Set(list.map((t) => t.id_tingkat.toLowerCase()));
+    const enriched = list.map((t) => ({
+      ...t,
+      jumlahSiswa: siswaCounts[t.id_tingkat] || 0,
+      jumlahMapel: mapelCounts[t.id_tingkat] || 0,
+      jumlahSoal: soalCounts[t.id_tingkat] || 0
+    }));
+
+    const extraSet = new Set<string>();
+    [...Object.keys(siswaCounts), ...Object.keys(mapelCounts), ...Object.keys(soalCounts)].forEach((k) => {
+      const trimmed = k.trim();
+      if (trimmed && !knownLower.has(trimmed.toLowerCase())) {
+        extraSet.add(trimmed);
+      }
+    });
+    const detectedExtraTingkat = Array.from(extraSet).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+
+    return { success: true, data: enriched, detectedExtraTingkat };
+  };
+
+  app.get('/api/admin/tingkat', requireStaffRead, async (_req, res) => {
+    try {
+      res.json(await buildAdminTingkatPayload());
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/tingkat/preset', requireAdmin, async (req, res) => {
+    try {
+      const preset = String(req.body?.preset || 'sma_smk').trim();
+      await saveMasterTingkat(getTingkatPreset(preset));
+      res.json({
+        ...(await buildAdminTingkatPayload()),
+        message: 'Preset tingkat berhasil diterapkan.'
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/admin/tingkat', requireAdmin, async (req, res) => {
+    try {
+      const idTingkat = String(req.body?.id_tingkat || '').trim().slice(0, 16);
+      let namaTingkat = String(req.body?.nama_tingkat || '').trim();
+      if (!idTingkat || /[/?\\]/.test(idTingkat)) {
+        return res.status(400).json({ success: false, error: 'Kode/ID Tingkat wajib diisi (maks 16 karakter tanpa / atau ?).' });
+      }
+      if (!namaTingkat) namaTingkat = `Tingkat ${idTingkat}`;
+      const list = await getCachedMasterTingkat();
+      if (list.some((item) => item.id_tingkat.toLowerCase() === idTingkat.toLowerCase())) {
+        return res.status(400).json({ success: false, error: `Kode Tingkat "${idTingkat}" sudah terdaftar.` });
+      }
+      const maxUrutan = list.reduce((acc, item) => Math.max(acc, item.urutan), 0);
+      const urutanNum = Number(req.body?.urutan);
+      const urutan = Number.isFinite(urutanNum) && urutanNum >= 1 ? Math.round(urutanNum) : maxUrutan + 1;
+      const status = String(req.body?.status || 'Aktif').trim().toLowerCase() === 'nonaktif' ? 'Nonaktif' : 'Aktif';
+      await saveMasterTingkat([...list, { id_tingkat: idTingkat, nama_tingkat: namaTingkat, urutan, status }]);
+      res.json({
+        ...(await buildAdminTingkatPayload()),
+        message: `Tingkat "${namaTingkat}" berhasil ditambahkan.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/admin/tingkat/:id', requireAdmin, async (req, res) => {
+    try {
+      const oldId = decodeURIComponent(req.params.id || '');
+      const list = await getCachedMasterTingkat();
+      const idx = list.findIndex((item) => item.id_tingkat === oldId);
+      if (idx < 0) {
+        return res.status(404).json({ success: false, error: 'Data tingkat tidak ditemukan.' });
+      }
+      const newId = req.body?.id_tingkat !== undefined ? String(req.body.id_tingkat).trim().slice(0, 16) : oldId;
+      if (!newId || /[/?\\]/.test(newId)) {
+        return res.status(400).json({ success: false, error: 'Kode/ID Tingkat tidak valid.' });
+      }
+      if (newId.toLowerCase() !== oldId.toLowerCase()) {
+        if (list.some((item, i) => i !== idx && item.id_tingkat.toLowerCase() === newId.toLowerCase())) {
+          return res.status(400).json({ success: false, error: `Kode Tingkat "${newId}" sudah digunakan.` });
+        }
+      }
+      const namaTingkat = String(req.body?.nama_tingkat ?? list[idx].nama_tingkat).trim() || `Tingkat ${newId}`;
+      const urutanNum = Number(req.body?.urutan);
+      const urutan = req.body?.urutan !== undefined && Number.isFinite(urutanNum) && urutanNum >= 1 ? Math.round(urutanNum) : list[idx].urutan;
+      const status = req.body?.status !== undefined
+        ? (String(req.body.status).trim().toLowerCase() === 'nonaktif' ? 'Nonaktif' : 'Aktif')
+        : list[idx].status;
+
+      const updated = [...list];
+      updated[idx] = { id_tingkat: newId, nama_tingkat: namaTingkat, urutan, status };
+
+      const cascade = req.body?.cascadeRename !== false;
+      if (newId !== oldId && cascade) {
+        await Promise.all([
+          supabase.from('siswa').update({ tingkat: newId }).eq('tingkat', oldId),
+          supabase.from('mapel').update({ tingkat: newId }).eq('tingkat', oldId),
+          supabase.from('soal').update({ tingkat: newId }).eq('tingkat', oldId),
+          supabase.from('hasil').update({ tingkat: newId }).eq('tingkat', oldId)
+        ]);
+        invalidateSiswaCache();
+        invalidateMapelCache();
+        invalidateSoalCache();
+      }
+
+      await saveMasterTingkat(updated);
+      res.json({
+        ...(await buildAdminTingkatPayload()),
+        message: `Tingkat "${namaTingkat}" berhasil diperbarui.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/admin/tingkat/:id', requireAdmin, async (req, res) => {
+    try {
+      const targetId = decodeURIComponent(req.params.id || '');
+      const list = await getCachedMasterTingkat();
+      if (list.length <= 1) {
+        return res.status(400).json({ success: false, error: 'Minimal harus ada 1 Master Tingkat yang tersisa.' });
+      }
+      const nextList = list.filter((item) => item.id_tingkat !== targetId);
+      if (nextList.length === list.length) {
+        return res.status(404).json({ success: false, error: 'Data tingkat tidak ditemukan.' });
+      }
+      await saveMasterTingkat(nextList);
+      res.json({
+        ...(await buildAdminTingkatPayload()),
+        message: `Tingkat "${targetId}" berhasil dihapus dari daftar Master Tingkat.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // --- ADMIN SOAL CRUD + BULK EXCEL IMPORT ---
   app.get('/api/admin/soal', requireStaffRead, async (req, res) => {
     try {
@@ -4184,7 +4526,7 @@ async function startServer() {
       success: true,
       configured: Boolean(apiKey),
       primaryModel: 'gemini-4-hydrogen',
-      fallbackModel: 'gemini-3.1-flash-lite'
+      fallbackModel: 'gemini-3.5-flash-lite'
     });
   });
 
@@ -4438,10 +4780,10 @@ async function startServer() {
           model: 'gemini-4-hydrogen',
           thinkingLevel: tingkatKesulitan === 'sulit' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
           timeoutMs: 22000,
-          attempts: 1
+          attempts: 2
         },
         {
-          model: 'gemini-3.1-flash-lite',
+          model: 'gemini-3.5-flash-lite',
           thinkingLevel: ThinkingLevel.MINIMAL,
           timeoutMs: 35000,
           attempts: 2
@@ -4535,14 +4877,23 @@ async function startServer() {
         throw lastErr || new Error('Model AI tidak mengembalikan konten soal.');
       }
 
-      let parsedJson: { questions?: any[] } = {};
+      let parsedJson: any = {};
       try {
-        parsedJson = JSON.parse(responseText);
+        const cleaned = responseText
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        parsedJson = JSON.parse(cleaned);
       } catch {
         throw new Error('Format JSON respons AI tidak valid. Silakan coba buat ulang soal.');
       }
 
-      const rawList = Array.isArray(parsedJson?.questions) ? parsedJson.questions : [];
+      const rawList = Array.isArray(parsedJson?.questions)
+        ? parsedJson.questions
+        : Array.isArray(parsedJson)
+          ? parsedJson
+          : [];
       if (rawList.length === 0) {
         throw new Error('AI menghasilkan 0 butir soal. Perjelas topik atau coba ulang.');
       }
@@ -5194,16 +5545,19 @@ async function startServer() {
       syncAutoSchedules().catch(() => {});
       const nis = req.params.nis;
 
-      const [allSiswas, mapels, waveCfg, { data: hasilRows }, { data: sesiRows }] = await Promise.all([
+      const [allSiswas, mapels, waveCfg, sessionSplitCfg, { data: hasilRows }, { data: sesiRows }] = await Promise.all([
         fetchAllSiswa(),
         fetchAllMapel(),
         getCachedWaveConfig(),
+        getCachedSessionSplitConfig(),
         runReadWithRetry(async () => supabase.from('hasil').select('*').eq('nis', nis)),
         runReadWithRetry(async () => supabase.from('sesi_ujian').select('*').eq('nis', nis))
       ]);
 
       const siswa = allSiswas.find((s) => s.NIS === String(nis));
       if (!siswa) return res.status(404).json({ error: 'Siswa tidak ditemukan' });
+
+      const sessionInfo = resolveStudentSessionAccess(siswa, allSiswas, sessionSplitCfg);
 
       const mapelMap = new Map(mapels.map((m) => [m.id, m]));
       const siswaMap = new Map([[siswa.NIS, siswa]]);
@@ -5242,6 +5596,7 @@ async function startServer() {
       res.json({
         serverTimeIso: new Date().toISOString(),
         siswa,
+        sessionInfo,
         activeSession,
         completedExamIds: results.map((r) => r.mapelId),
         availableExams,
@@ -5259,12 +5614,13 @@ async function startServer() {
       const cleanNis = String(NIS || '');
       const cleanMapelId = String(mapelId || '');
 
-      const [mapels, allQuestions, allSiswas, waveCfg, { data: existingHasil }, { data: existingSesi }] =
+      const [mapels, allQuestions, allSiswas, waveCfg, sessionSplitCfg, { data: existingHasil }, { data: existingSesi }] =
         await Promise.all([
           fetchAllMapel(),
           fetchAllSoal(cleanMapelId),
           fetchAllSiswa(),
           getCachedWaveConfig(),
+          getCachedSessionSplitConfig(),
           runReadWithRetry(async () =>
             supabase.from('hasil').select('id').eq('nis', cleanNis).eq('id_mapel', cleanMapelId).maybeSingle()
           ),
@@ -5288,6 +5644,16 @@ async function startServer() {
       }
       if (existingHasil) {
         return res.status(400).json({ error: 'Anda sudah menyelesaikan ujian untuk mata pelajaran ini!' });
+      }
+
+      if (!existingSesi) {
+        const sessAccess = resolveStudentSessionAccess(siswa, allSiswas, sessionSplitCfg);
+        if (!sessAccess.allowed) {
+          return res.status(403).json({
+            error: sessAccess.reason,
+            sessionInfo: sessAccess
+          });
+        }
       }
 
       // Enforce staggered wave entry when starting a fresh session under Otomatis schedule
@@ -5859,166 +6225,6 @@ async function startServer() {
     }
   });
 
-  // --- DEVELOPER CONSOLE API ROUTES ---
-  const getDevSession = (req: Request): DevSession | null => {
-    const tok = String(req.headers['x-dev-token'] || '').trim();
-    if (!tok) return null;
-    const sess = devSessions.get(tok);
-    if (!sess) return null;
-    if (Date.now() > sess.expiresAt) {
-      devSessions.delete(tok);
-      return null;
-    }
-    return sess;
-  };
-
-  app.post('/api/dev/verify-pin', (req, res) => {
-    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
-    const now = Date.now();
-    const rec = devPinAttempts.get(ip);
-    if (rec && now < rec.resetAt && rec.count >= 8) {
-      return res.status(429).json({
-        success: false,
-        error: 'Terlalu banyak percobaan PIN gagal. Tunggu 5 menit sebelum mencoba lagi.'
-      });
-    }
-
-    if (!isOriginValid(req)) {
-      return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });
-    }
-
-    const pin = String(req.body?.pin || '').trim();
-    if (!verifyDeveloperPin(pin)) {
-      const nextRec = !rec || now >= rec.resetAt ? { count: 1, resetAt: now + 5 * 60 * 1000 } : { count: rec.count + 1, resetAt: rec.resetAt };
-      devPinAttempts.set(ip, nextRec);
-      return res.status(401).json({ success: false, error: 'PIN salah! Akses ditolak.' });
-    }
-
-    devPinAttempts.delete(ip);
-    const token = crypto.randomBytes(24).toString('hex');
-    devSessions.set(token, {
-      token,
-      expiresAt: now + DEV_SESSION_TTL_MS
-    });
-    return res.json({ success: true, devToken: token });
-  });
-
-  app.get('/api/dev/sql-schema', (req, res) => {
-    const devSess = getDevSession(req);
-    if (!devSess) {
-      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
-    }
-    return res.json({ success: true, sqlSchema: SUPABASE_SETUP_SQL });
-  });
-
-  app.post('/api/dev/one-click-config', async (req, res) => {
-    const devSess = getDevSession(req);
-    if (!devSess) {
-      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
-    }
-    if (!isOriginValid(req)) {
-      return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });
-    }
-
-    try {
-      const resolved = resolveSupabaseConfig();
-      const testClient = createClient(resolved.url, resolved.key, {
-        auth: { persistSession: false, autoRefreshToken: false }
-      });
-      const diagnostics = await inspectSupabaseSchemaHealth(testClient);
-
-      return res.json({
-        success: true,
-        supabaseUrl: resolved.url,
-        serviceRoleKey: resolved.key,
-        anonKey: resolved.anonKey,
-        diagnostics
-      });
-    } catch (err: any) {
-      return res.status(500).json({
-        success: false,
-        error: err?.message || 'Gagal memuat konfigurasi Supabase dari server.'
-      });
-    }
-  });
-
-  app.post('/api/dev/save-supabase-config', async (req, res) => {
-    const devSess = getDevSession(req);
-    if (!devSess) {
-      return res.status(401).json({ success: false, error: 'Sesi Developer tidak valid atau kedaluwarsa.' });
-    }
-    if (!isOriginValid(req)) {
-      return res.status(403).json({ success: false, error: 'Permintaan tidak valid (Origin check).' });
-    }
-
-    const rawUrl = String(req.body?.supabaseUrl || '').trim();
-    const serviceRoleKey = String(req.body?.serviceRoleKey || '').trim();
-    const anonKey = String(req.body?.anonKey || '').trim();
-
-    const urlCheck = validateSafeSupabaseUrl(rawUrl);
-    if ('error' in urlCheck) {
-      return res.status(400).json({ success: false, error: urlCheck.error });
-    }
-    const cleanSupabaseUrl = urlCheck.cleanUrl;
-    if (serviceRoleKey.length < 20) {
-      return res.status(400).json({ success: false, error: 'Service Role Key / API Key Supabase tidak valid.' });
-    }
-
-    try {
-      const nextClient = createClient(cleanSupabaseUrl, serviceRoleKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-        realtime: { params: { eventsPerSecond: 20 } }
-      });
-
-      const { error: pingErr } = await nextClient.from('config').select('id').limit(1);
-      if (pingErr && !/does not exist|relation .* not|schema cache/i.test(pingErr.message || '')) {
-        throw new Error(`Koneksi ke Supabase gagal: ${pingErr.message}`);
-      }
-
-      const diagnostics = await inspectSupabaseSchemaHealth(nextClient);
-
-      // Hot-swap active Supabase client & environment in memory
-      if (activeRealtimeChannel) {
-        try {
-          supabase.removeChannel(activeRealtimeChannel);
-        } catch {
-          // Ignore old channel cleanup errors
-        }
-      }
-      sbConfig = { url: cleanSupabaseUrl, key: serviceRoleKey, anonKey };
-      supabase = nextClient;
-      process.env.SUPABASE_URL = cleanSupabaseUrl;
-      process.env.SUPABASE_SERVICE_ROLE_KEY = serviceRoleKey;
-      if (anonKey) process.env.SUPABASE_ANON_KEY = anonKey;
-
-      activeExamAnswers.clear();
-      recentCompletedResults.clear();
-      invalidateConfigCache();
-      invalidateWaveConfigCache();
-      invalidateMapelCache();
-      invalidateSoalCache();
-      invalidateSiswaCache();
-      invalidateSesiCache();
-      invalidateHasilCache();
-      supabaseMetaCache = null;
-
-      activeRealtimeChannel = initSupabaseRealtime();
-
-      return res.json({
-        success: true,
-        message: diagnostics.tablesReady
-          ? 'Konfigurasi Supabase berhasil disimpan dan langsung aktif!'
-          : `Konfigurasi tersimpan dan terhubung, namun tabel berikut belum dibuat di Supabase: ${diagnostics.missingTables.join(', ')}. Jalankan Kode SQL di atas pada SQL Editor Supabase.`,
-        diagnostics
-      });
-    } catch (err: any) {
-      return res.status(400).json({
-        success: false,
-        error: err?.message || 'Gagal memverifikasi atau menyimpan konfigurasi Supabase.'
-      });
-    }
-  });
-
   // Return structured 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ success: false, error: 'Endpoint API tidak ditemukan.' });
@@ -6065,9 +6271,6 @@ async function startServer() {
       }
       for (const [imgKey, imgEntry] of essayImageCache.entries()) {
         if (now > imgEntry.expiresAt) essayImageCache.delete(imgKey);
-      }
-      for (const [dTok, dSess] of devSessions.entries()) {
-        if (now > dSess.expiresAt) devSessions.delete(dTok);
       }
       for (const [jti, exp] of revokedSessionJtis.entries()) {
         if (now > exp) revokedSessionJtis.delete(jti);

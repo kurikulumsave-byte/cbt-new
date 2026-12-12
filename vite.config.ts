@@ -5,10 +5,45 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: process.env.VITE_BASE_PATH || '/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+      },
+    },
+    optimizeDeps: {
+      entries: ['index.html'],
+    },
+    build: {
+      chunkSizeWarningLimit: 900,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('vite/preload-helper') || id.includes('commonjsHelpers')) {
+              return 'vendor-react';
+            }
+            if (!id.includes('node_modules')) return;
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('/xlsx/')) {
+              return 'vendor-xlsx';
+            }
+            if (id.includes('/jspdf') || id.includes('/html2canvas/') || id.includes('/dompurify/')) {
+              return 'vendor-pdf';
+            }
+            if (id.includes('/docx/')) {
+              return 'vendor-docx';
+            }
+            if (id.includes('/katex/')) {
+              return 'vendor-katex';
+            }
+          },
+        },
       },
     },
     server: {

@@ -4,7 +4,6 @@
  */
 
 import React from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { CheckCircle2, AlertTriangle, Info, X, UserPlus } from 'lucide-react';
 
 export type NotificationType = 'success' | 'error' | 'info' | 'realtime';
@@ -77,28 +76,22 @@ export const NotificationContainer: React.FC<NotificationProps> = ({ notificatio
       className="fixed top-4 right-4 z-[99999] flex flex-col gap-2.5 max-w-sm w-[calc(100vw-2rem)] sm:w-full pointer-events-none"
       aria-live="polite"
     >
-      <AnimatePresence initial={false}>
-        {notifications.map((n) => {
-          const cfg = VARIANT_CONFIG[n.type] || VARIANT_CONFIG.info;
-          const isRealtime = n.type === 'realtime';
+      {notifications.map((n) => {
+        const cfg = VARIANT_CONFIG[n.type] || VARIANT_CONFIG.info;
+        const isRealtime = n.type === 'realtime';
 
-          const renderIcon = () => {
-            if (n.type === 'success') return <CheckCircle2 className="w-5 h-5" />;
-            if (n.type === 'error') return <AlertTriangle className="w-5 h-5" />;
-            if (n.type === 'realtime') return <UserPlus className="w-5 h-5" />;
-            return <Info className="w-5 h-5" />;
-          };
+        const renderIcon = () => {
+          if (n.type === 'success') return <CheckCircle2 className="w-5 h-5" />;
+          if (n.type === 'error') return <AlertTriangle className="w-5 h-5" />;
+          if (n.type === 'realtime') return <UserPlus className="w-5 h-5" />;
+          return <Info className="w-5 h-5" />;
+        };
 
-          return (
-            <motion.div
-              key={n.id}
-              layout
-              initial={{ opacity: 0, y: -16, x: 24, scale: 0.94 }}
-              animate={{ opacity: 1, y: 0, x: 0, scale: 1 }}
-              exit={{ opacity: 0, x: 48, scale: 0.92 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-              className={`pointer-events-auto relative overflow-hidden rounded-2xl border ${cfg.containerClass}`}
-            >
+        return (
+          <div
+            key={n.id}
+            className={`cbt-toast-in pointer-events-auto relative overflow-hidden rounded-2xl border ${cfg.containerClass}`}
+          >
               <div className={`absolute left-0 top-0 bottom-0 w-1.5 ${cfg.accentClass}`} />
 
               <div className="pl-4 pr-3 py-3.5 flex items-start gap-3">
@@ -138,16 +131,13 @@ export const NotificationContainer: React.FC<NotificationProps> = ({ notificatio
                 </button>
               </div>
 
-              <motion.div
-                initial={{ scaleX: 1 }}
-                animate={{ scaleX: 0 }}
-                transition={{ duration: cfg.durationSec, ease: 'linear' }}
-                className={`h-0.5 w-full origin-left ${cfg.progressClass}`}
-              />
-            </motion.div>
-          );
-        })}
-      </AnimatePresence>
+            <div
+              className={`h-0.5 w-full origin-left ${cfg.progressClass}`}
+              style={{ animation: `cbt-toast-progress ${cfg.durationSec}s linear forwards` }}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 };

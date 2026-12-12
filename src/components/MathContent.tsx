@@ -4,6 +4,7 @@
  */
 
 import React, { useMemo } from 'react';
+import 'katex/dist/katex.min.css';
 import { renderMathRichHtml } from '../utils/mathRender';
 
 interface MathContentProps {
@@ -21,10 +22,17 @@ export const MathContent: React.FC<MathContentProps> = ({
   inline = false,
   className = ''
 }) => {
-  const html = useMemo(
-    () => renderMathRichHtml(text || '', { allowHtml, preserveNewlines }),
-    [text, allowHtml, preserveNewlines]
-  );
+  const html = useMemo(() => {
+    try {
+      return renderMathRichHtml(text || '', { allowHtml, preserveNewlines });
+    } catch {
+      const safeText = String(text || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      return preserveNewlines ? safeText.replace(/\n/g, '<br/>') : safeText;
+    }
+  }, [text, allowHtml, preserveNewlines]);
 
   if (inline) {
     return (

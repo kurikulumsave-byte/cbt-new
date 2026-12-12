@@ -4,9 +4,10 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { HasilUjian, MataPelajaran, Soal, Siswa } from '../types';
-import { apiFetch, getApiBaseUrl } from '../utils/api';
+import { HasilUjian, MataPelajaran, Soal, Siswa, TingkatKelas } from '../types';
+import { apiFetch, getApiBaseUrl, resolveApiUrl } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import * as XLSX from 'xlsx';
 import {
   Search,
@@ -46,8 +47,9 @@ function extractEssayAnswer(rawAns: any): {
   ) {
     const text = typeof rawAns.text === 'string' ? rawAns.text.trim() : '';
     const rawUrl = typeof rawAns.imageUrl === 'string' ? rawAns.imageUrl.trim() : '';
+    const resolvedRawUrl = rawUrl && rawUrl.startsWith('/') ? resolveApiUrl(rawUrl) : rawUrl;
     const rawData = typeof rawAns.imageData === 'string' ? rawAns.imageData.trim() : '';
-    const previewSrc = rawUrl || rawData;
+    const previewSrc = resolvedRawUrl || rawData;
     return { isEssayObj: true, text, hasPhoto: Boolean(previewSrc), previewSrc };
   }
   return { isEssayObj: false, text: '', hasPhoto: false, previewSrc: '' };
@@ -55,12 +57,16 @@ function extractEssayAnswer(rawAns: any): {
 
 function buildDurableEssayPhotoUrl(hasilId: string, soalId: string, fallbackUrl?: string): string {
   const apiBase = getApiBaseUrl();
-  const origin = apiBase || (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
+  const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
   if (hasilId && soalId) {
-    return `${origin}/api/public/essay-image/hasil/${encodeURIComponent(hasilId)}/${encodeURIComponent(soalId)}`;
+    const resolved = resolveApiUrl(`/api/public/essay-image/hasil/${encodeURIComponent(hasilId)}/${encodeURIComponent(soalId)}`);
+    if (apiBase || /^https?:\/\//i.test(resolved)) return resolved;
+    return `${origin}${resolved}`;
   }
   if (fallbackUrl && fallbackUrl.startsWith('/')) {
-    return `${origin}${fallbackUrl}`;
+    const resolvedFallback = resolveApiUrl(fallbackUrl);
+    if (apiBase || /^https?:\/\//i.test(resolvedFallback)) return resolvedFallback;
+    return `${origin}${resolvedFallback}`;
   }
   return fallbackUrl || '';
 }
@@ -82,6 +88,7 @@ export const AdminHasilUjian: React.FC<AdminHasilUjianProps> = ({
   const [results, setResults] = useState<HasilUjian[]>([]);
   const [mapelList, setMapelList] = useState<MataPelajaran[]>([]);
   const [siswaList, setSiswaList] = useState<Siswa[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [soalList, setSoalList] = useState<Soal[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -111,6 +118,21 @@ export const AdminHasilUjian: React.FC<AdminHasilUjianProps> = ({
   useEffect(() => {
     showStudentsRef.current = showStudents;
   }, [showStudents]);
+
+  useEffect(() => {
+    fetchMasterTingkat().then(setTingkatList);
+    return subscribeTingkatUpdates(setTingkatList);
+  }, []);
+
+  const tingkatFilterOptions = React.useMemo(
+    () =>
+      buildTingkatOptions(
+        tingkatList,
+        [...mapelList.map((m) => m.tingkat), ...siswaList.map((s) => s.tingkat), ...results.map((r) => r.tingkatSiswa)],
+        false
+      ),
+    [tingkatList, mapelList, siswaList, results]
+  );
 
   const fetchResultsData = async (mode: 'summary' | 'full' = 'summary'): Promise<{
     results: HasilUjian[];
@@ -675,9 +697,9 @@ export const AdminHasilUjian: React.FC<AdminHasilUjianProps> = ({
               className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-700 focus:outline-none focus:border-blue-500 font-semibold"
             >
               <option value="Semua">Semua Tingkat</option>
-              <option value="10">Kelas X (10)</option>
-              <option value="11">Kelas XI (11)</option>
-              <option value="12">Kelas XII (12)</option>
+              {tingkatFilterOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
           </div>
 
@@ -786,7 +808,7 @@ export const AdminHasilUjian: React.FC<AdminHasilUjianProps> = ({
             {loading && results.length === 0 ? (
               <div className="p-12 text-center text-slate-400 flex flex-col items-center justify-center gap-3">
                 <RefreshCw className="w-8 h-8 animate-spin text-blue-600" />
-                <p>Membaca data rekap nilai dari Supabase...</p>
+                <p>Membaca data rekap nilai dari database...</p>
               </div>
             ) : !showStudents ? (
               <div className="p-10 text-center flex flex-col items-center justify-center gap-3">

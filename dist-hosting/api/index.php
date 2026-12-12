@@ -1,6 +1,6 @@
 <?php
 /**
- * Router REST API CBT Pro 2026 — Edisi PHP + MySQL (Skala Kecil / InfinityFree)
+ * Router REST API CBT Pro 2026 — Edisi Hosting Berbayar (PHP + MySQL)
  */
 
 declare(strict_types=1);
@@ -10,14 +10,23 @@ require_once __DIR__ . '/helpers.php';
 
 // CORS untuk rute publik (portal / Google Sites) dan preflight
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
-$routeRaw = $_GET['_route'] ?? '';
-if ($routeRaw === '' && !empty($_SERVER['REQUEST_URI'])) {
-  $uriPath = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?: '';
-  if (preg_match('#/api/(.*)$#', $uriPath, $m)) {
-    $routeRaw = $m[1];
+$routeRaw = trim((string)($_GET['_route'] ?? ''));
+if ($routeRaw === '' && !empty($_SERVER['PATH_INFO'])) {
+  $routeRaw = (string)$_SERVER['PATH_INFO'];
+}
+if ($routeRaw === '') {
+  $candidateUri = (string)($_SERVER['REQUEST_URI'] ?? ($_SERVER['REDIRECT_URL'] ?? ''));
+  if ($candidateUri !== '') {
+    $uriPath = parse_url($candidateUri, PHP_URL_PATH) ?: '';
+    if (preg_match('#/api(?:/index\.php)?/?(.*)$#', $uriPath, $m)) {
+      $routeRaw = $m[1];
+    }
   }
 }
-$route = trim((string)$routeRaw, '/');
+$route = trim($routeRaw, '/');
+if ($route === 'index.php') {
+  $route = '';
+}
 
 if ($route === 'public' || strpos($route, 'public/') === 0) {
   header('Access-Control-Allow-Origin: *');
@@ -34,11 +43,34 @@ if ($method === 'OPTIONS') {
   exit;
 }
 
+$isPlaceholderConfig =
+  trim((string)($cfg['db_name'] ?? '')) === '' ||
+  (string)($cfg['db_name'] ?? '') === 'NAMA_DATABASE_ANDA' ||
+  in_array((string)($cfg['db_pass'] ?? ''), ['PASSWORD_DATABASE_ANDA', 'GANTI_PASSWORD_MYSQL_ANDA'], true);
+
 // Endpoint tanpa database
-if ($method === 'GET' && $route === 'health') {
+if ($method === 'GET' && ($route === 'health' || $route === '')) {
+  $tablesReady = false;
+  $dbConnected = false;
+  if (!$isPlaceholderConfig) {
+    try {
+      $pdoCheck = cbt_pdo($cfg);
+      $dbConnected = true;
+      cbt_ensure_schema($pdoCheck);
+      $tablesReady = true;
+    } catch (Throwable $e) {
+      $tablesReady = false;
+    }
+  }
   cbt_json([
     'ok' => true,
     'engine' => 'php-mysql',
+    'configured' => !$isPlaceholderConfig,
+    'dbConnected' => $dbConnected,
+    'tablesReady' => $tablesReady,
+    'message' => $isPlaceholderConfig
+      ? 'API aktif, namun database di api/config.php belum diisi. Buka /setup.php untuk konfigurasi.'
+      : ($route === '' ? 'API PHP CBT Pro 2026 aktif. Gunakan /api/health untuk cek status.' : 'OK'),
     'timestamp' => cbt_now_iso()
   ]);
 }
@@ -48,6 +80,13 @@ if ($method === 'POST' && $route === 'crypto/handshake') {
     'success' => true,
     'disabled' => true
   ]);
+}
+
+if ($isPlaceholderConfig) {
+  cbt_json([
+    'success' => false,
+    'error' => 'Database MySQL belum dikonfigurasi. Silakan buka halaman setup.php atau lengkapi file api/config.php.'
+  ], 503);
 }
 
 // Koneksi MySQL PDO
@@ -103,26 +142,6 @@ $requireStudent = function () use ($getSession): array {
   return $sess;
 };
 
-$requireDev = function () use ($secret): array {
-  $tok = trim((string)($_SERVER['HTTP_X_DEV_TOKEN'] ?? ''));
-  if ($tok === '' && function_exists('apache_request_headers')) {
-    foreach (apache_request_headers() as $k => $v) {
-      if (strtolower((string)$k) === 'x-dev-token') {
-        $tok = trim((string)$v);
-        break;
-      }
-    }
-  }
-  if ($tok === '') {
-    cbt_json(['success' => false, 'error' => 'Sesi Developer tidak valid atau kedaluwarsa.'], 401);
-  }
-  $payload = cbt_verify_token($tok, $secret . '_dev');
-  if (!$payload || ($payload['scope'] ?? '') !== 'dev') {
-    cbt_json(['success' => false, 'error' => 'Sesi Developer tidak valid atau kedaluwarsa.'], 401);
-  }
-  return $payload;
-};
-
 // Helper batch load
 $fetchAllSiswa = function () use ($pdo): array {
   $rows = $pdo->query("SELECT * FROM siswa ORDER BY tingkat ASC, kelas ASC, nama ASC")->fetchAll();
@@ -158,9 +177,9 @@ $getProjectInfo = function () use ($pdo, $cfg): array {
   $meta = ($row && !empty($row['meta_json'])) ? json_decode((string)$row['meta_json'], true) : [];
   if (!is_array($meta)) $meta = [];
   return [
-    'projectRef' => (string)($cfg['db_name'] ?? 'mysql_infinityfree'),
+    'projectRef' => (string)($cfg['db_name'] ?? 'mysql_cbt'),
     'projectUrl' => (string)($cfg['db_host'] ?? 'localhost'),
-    'projectName' => (string)($meta['projectName'] ?? ($cfg['hosting_label'] ?? 'MySQL InfinityFree')),
+    'projectName' => (string)($meta['projectName'] ?? ($cfg['hosting_label'] ?? 'MySQL Hosting')),
     'ownerEmail' => (string)($meta['ownerEmail'] ?? ($cfg['owner_email'] ?? '')),
     'updatedAt' => $meta['updatedAt'] ?? null
   ];
@@ -280,7 +299,17 @@ if ($method === 'POST' && $route === 'auth/login') {
     cbt_json(['success' => false, 'message' => 'Kata sandi salah! Periksa kembali NIS/Username dan password Anda.'], 401);
   }
 
-  $userObj = array_merge(cbt_map_siswa($row), ['role' => 'siswa']);
+  $cfgData = $fetchConfig();
+  $sessAccess = cbt_resolve_student_session_access($pdo, $cfgData, $row);
+  if (!$sessAccess['allowed']) {
+    cbt_json([
+      'success' => false,
+      'message' => $sessAccess['reason'],
+      'sessionInfo' => $sessAccess
+    ], 403);
+  }
+
+  $userObj = array_merge(cbt_map_siswa($row), ['role' => 'siswa', 'sessionInfo' => $sessAccess]);
   $issueSession('siswa', $userObj);
 }
 
@@ -306,7 +335,20 @@ if ($method === 'POST' && $route === 'auth/logout') {
 // =========================================================================
 
 if ($method === 'GET' && $route === 'public/settings') {
-  cbt_json($fetchConfig());
+  try {
+    cbt_json($fetchConfig());
+  } catch (PDOException $e) {
+    if ($e->getCode() === '42S02' || strpos($e->getMessage(), "doesn't exist") !== false) {
+      cbt_ensure_schema($pdo);
+      cbt_json($fetchConfig());
+    }
+    throw $e;
+  }
+}
+
+if ($method === 'GET' && $route === 'public/tingkat') {
+  header('Cache-Control: public, max-age=10');
+  cbt_json(['success' => true, 'data' => cbt_get_master_tingkat($pdo)]);
 }
 
 if ($method === 'GET' && $route === 'public/today-schedule') {
@@ -426,6 +468,27 @@ if ($method === 'GET' && $route === 'admin/settings') {
 if ($method === 'PUT' && $route === 'admin/settings') {
   $requireAdmin();
   $body = cbt_read_json();
+
+  $curRow = $pdo->query("SELECT meta_json FROM config WHERE id = 1 LIMIT 1")->fetch();
+  $meta = ($curRow && !empty($curRow['meta_json'])) ? json_decode((string)$curRow['meta_json'], true) : [];
+  if (!is_array($meta)) $meta = [];
+  $curSplit = isset($meta['sessionSplit']) && is_array($meta['sessionSplit']) ? $meta['sessionSplit'] : [];
+  $sessionKeys = [
+    'sesiModeAktif', 'sesiPembagian', 'sesi1Kelas', 'sesiKontrolMode', 'sesiAktifManual',
+    'sesi1JamMulai', 'sesi1JamSelesai', 'sesi2JamMulai', 'sesi2JamSelesai', 'antreanMuatDanKirimDetik'
+  ];
+  $hasSessionPatch = false;
+  foreach ($sessionKeys as $sk) {
+    if (array_key_exists($sk, $body)) {
+      $curSplit[$sk] = $body[$sk];
+      $hasSessionPatch = true;
+    }
+  }
+  if ($hasSessionPatch) {
+    $meta['sessionSplit'] = cbt_normalize_session_split($curSplit);
+  }
+  $metaJson = json_encode($meta ?: new stdClass(), JSON_UNESCAPED_UNICODE);
+
   $st = $pdo->prepare("
     UPDATE config SET
       nama_sekolah = ?,
@@ -435,6 +498,7 @@ if ($method === 'PUT' && $route === 'admin/settings') {
       fullscreen = ?,
       tampil_nilai = ?,
       auto_submit_exit = ?,
+      meta_json = ?,
       updated_at = NOW()
     WHERE id = 1
   ");
@@ -445,11 +509,12 @@ if ($method === 'PUT' && $route === 'admin/settings') {
     ($body['antiKecuranganAktif'] ?? true) !== false ? 'On' : 'Off',
     ($body['layarPenuhAktif'] ?? true) !== false ? 'On' : 'Off',
     !empty($body['tampilNilai']) ? 'On' : 'Off',
-    !empty($body['autoSubmitExit']) ? 'On' : 'Off'
+    !empty($body['autoSubmitExit']) ? 'On' : 'Off',
+    $metaJson
   ]);
   cbt_json([
     'success' => true,
-    'message' => 'Pengaturan sekolah berhasil diperbarui',
+    'message' => 'Pengaturan sekolah & sesi berhasil diperbarui',
     'data' => $fetchConfig()
   ]);
 }
@@ -525,7 +590,16 @@ if ($method === 'GET' && $route === 'admin/db-stats') {
   $hasilRows = $pdo->query("SELECT id, nis, nama, kelas, jawaban_detail FROM hasil")->fetchAll();
   $sesiRows = $pdo->query("SELECT id, nis, id_mapel, waktu_mulai, jawaban_draft FROM sesi_ujian")->fetchAll();
 
-  $soalBytes = 0;
+  $classMap = [];
+  foreach ($siswaRows as $sr) {
+    $ck = trim((string)($sr['kelas'] ?? ''));
+    if ($ck !== '') $classMap[$ck] = true;
+  }
+  $availableClasses = array_keys($classMap);
+  natcasesort($availableClasses);
+  $availableClasses = array_values($availableClasses);
+
+  $soalBytesEst = 0;
   $soalImagesBytes = 0;
   $soalWithImagesCount = 0;
   foreach ($soalRows as $s) {
@@ -534,46 +608,67 @@ if ($method === 'GET' && $route === 'admin/db-stats') {
       $soalWithImagesCount++;
       $soalImagesBytes += $imgB;
     }
-    $soalBytes += 120 + strlen((string)$s['pertanyaan']) + strlen((string)($s['opsi'] ?? '')) + strlen((string)($s['kunci'] ?? '')) + $imgB;
+    $soalBytesEst += 120 + strlen((string)$s['pertanyaan']) + strlen((string)($s['opsi'] ?? '')) + strlen((string)($s['kunci'] ?? '')) + $imgB;
   }
 
-  $hasilBytes = 0;
+  $hasilBytesEst = 0;
   foreach ($hasilRows as $h) {
-    $hasilBytes += 120 + strlen((string)$h['nis']) + strlen((string)$h['nama']) + strlen((string)$h['kelas']) + strlen((string)($h['jawaban_detail'] ?? ''));
+    $hasilBytesEst += 120 + strlen((string)$h['nis']) + strlen((string)$h['nama']) + strlen((string)$h['kelas']) + strlen((string)($h['jawaban_detail'] ?? ''));
   }
 
-  $siswaBytes = 0;
+  $siswaBytesEst = 0;
   foreach ($siswaRows as $st) {
-    $siswaBytes += 95 + strlen((string)$st['nis']) + strlen((string)$st['nama']) + strlen((string)$st['kelas']) + strlen((string)($st['konsentrasi'] ?? ''));
+    $siswaBytesEst += 95 + strlen((string)$st['nis']) + strlen((string)$st['nama']) + strlen((string)$st['kelas']) + strlen((string)($st['konsentrasi'] ?? ''));
   }
 
-  $sesiBytes = 0;
+  $sesiBytesEst = 0;
   foreach ($sesiRows as $se) {
-    $sesiBytes += 100 + strlen((string)$se['nis']) + strlen((string)$se['id_mapel']) + strlen((string)$se['waktu_mulai']) + strlen((string)($se['jawaban_draft'] ?? ''));
+    $sesiBytesEst += 100 + strlen((string)$se['nis']) + strlen((string)$se['id_mapel']) + strlen((string)$se['waktu_mulai']) + strlen((string)($se['jawaban_draft'] ?? ''));
   }
 
-  $mapelConfigBytes = 512;
+  $mapelConfigBytesEst = 512;
   foreach ($mapelRows as $m) {
-    $mapelConfigBytes += 110 + strlen((string)$m['nama_mapel']) + strlen((string)$m['jadwal']) + strlen((string)$m['jadwal_selesai']);
+    $mapelConfigBytesEst += 110 + strlen((string)$m['nama_mapel']) + strlen((string)$m['jadwal']) + strlen((string)$m['jadwal_selesai']);
   }
 
-  $dbUsedBytes = $soalBytes + $hasilBytes + $siswaBytes + $sesiBytes + $mapelConfigBytes;
-  $dbQuotaBytes = 400 * 1024 * 1024; // ~400 MB kuota aman MySQL InfinityFree
+  // Ambil ukuran aktual MySQL dari information_schema (Virtualmin: Space used by databases)
+  $realTableBytes = [];
+  try {
+    $infoStmt = $pdo->query("SELECT TABLE_NAME, (COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)) AS total_bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()");
+    foreach ($infoStmt->fetchAll() as $tr) {
+      $tName = strtolower((string)($tr['TABLE_NAME'] ?? ''));
+      $realTableBytes[$tName] = (int)($tr['total_bytes'] ?? 0);
+    }
+  } catch (Throwable $e) {
+    $realTableBytes = [];
+  }
+
+  $soalBytes = max($soalBytesEst, (int)($realTableBytes['soal'] ?? 0));
+  $hasilBytes = max($hasilBytesEst, (int)($realTableBytes['hasil'] ?? 0));
+  $siswaBytes = max($siswaBytesEst, (int)($realTableBytes['siswa'] ?? 0));
+  $sesiBytes = max($sesiBytesEst, (int)($realTableBytes['sesi_ujian'] ?? 0));
+  $mapelConfigBytes = max($mapelConfigBytesEst, (int)($realTableBytes['mapel'] ?? 0) + (int)($realTableBytes['config'] ?? 0));
+
+  $realMySqlTotal = array_sum($realTableBytes);
+  $dbUsedBytes = $realMySqlTotal > 0 ? $realMySqlTotal : ($soalBytes + $hasilBytes + $siswaBytes + $sesiBytes + $mapelConfigBytes);
+
+  // Ukur pemakaian file aplikasi web + unggahan foto esai di hosting (Home disk space used)
+  $rootDir = dirname(__DIR__);
+  $essayDir = $rootDir . '/uploads/essay';
+  $appStats = cbt_measure_dir_stats($rootDir, [$essayDir]);
+  $essayStats = cbt_measure_dir_stats($essayDir);
+
+  $hostingQuotaGb = max(1.0, (float)($cfg['hosting_quota_gb'] ?? 5));
+  $hostingQuotaBytes = (int)round($hostingQuotaGb * 1024 * 1024 * 1024);
+
+  $dbQuotaBytes = $hostingQuotaBytes;
   $dbRemainingBytes = max(0, $dbQuotaBytes - $dbUsedBytes);
   $dbPercentUsed = round(min(100, ($dbUsedBytes / $dbQuotaBytes) * 100), 2);
 
-  $essayDir = dirname(__DIR__) . '/uploads/essay';
-  $storageUsedBytes = 0;
-  $storageFileCount = 0;
-  if (is_dir($essayDir)) {
-    foreach (glob($essayDir . '/*') ?: [] as $f) {
-      if (is_file($f) && basename($f) !== '.htaccess') {
-        $storageUsedBytes += (int)filesize($f);
-        $storageFileCount++;
-      }
-    }
-  }
-  $storageQuotaBytes = 1024 * 1024 * 1024; // 1 GB kuota referensi folder uploads
+  // Total pemakaian disk hosting = MySQL DB + file aplikasi + foto jawaban esai
+  $storageUsedBytes = $dbUsedBytes + $appStats['bytes'] + $essayStats['bytes'];
+  $storageFileCount = $appStats['files'] + $essayStats['files'];
+  $storageQuotaBytes = $hostingQuotaBytes;
   $storageRemainingBytes = max(0, $storageQuotaBytes - $storageUsedBytes);
   $storagePercentUsed = round(min(100, ($storageUsedBytes / $storageQuotaBytes) * 100), 2);
 
@@ -594,22 +689,23 @@ if ($method === 'GET' && $route === 'admin/db-stats') {
     ? 'kritis'
     : (($dbPercentUsed >= 65 || $storagePercentUsed >= 65) ? 'perhatian' : 'optimal');
 
-  $notes = ['Mode database: PHP + MySQL lokal (' . ($cfg['db_name'] ?? 'MySQL') . ').'];
+  $fmtMb = fn(int $b): string => number_format($b / (1024 * 1024), 2) . ' MB';
+  $notes = [
+    'Kuota hosting dikonfigurasi ' . $hostingQuotaGb . ' GB (Database MySQL: ' . ($cfg['db_name'] ?? 'MySQL') . ').',
+    'Pemakaian real hosting: Database MySQL ' . $fmtMb($dbUsedBytes) . ' + File Web ' . $fmtMb($appStats['bytes']) . ' (' . $appStats['files'] . ' berkas) + Foto Esai ' . $fmtMb($essayStats['bytes']) . ' (' . $essayStats['files'] . ' foto).'
+  ];
   if ($soalWithImagesCount > 0) {
-    $notes[] = $soalWithImagesCount . ' soal memiliki gambar tertanam (' . number_format($soalImagesBytes / (1024 * 1024), 2) . ' MB).';
-  }
-  if ($storageFileCount > 0) {
-    $notes[] = 'Folder uploads/essay/ menyimpan ' . $storageFileCount . ' foto jawaban esai siswa.';
+    $notes[] = $soalWithImagesCount . ' soal memiliki gambar tertanam (' . $fmtMb($soalImagesBytes) . ').';
   }
 
   cbt_json([
     'connected' => true,
-    'projectInfo' => $getProjectInfo(),
     'siswa' => count($siswaRows),
     'mapel' => count($mapelRows),
     'soal' => count($soalRows),
     'hasil' => count($hasilRows),
     'sesiAktif' => count($sesiRows),
+    'availableClasses' => $availableClasses,
     'memory' => [
       'dbUsedBytes' => $dbUsedBytes,
       'dbQuotaBytes' => $dbQuotaBytes,
@@ -643,11 +739,13 @@ if ($method === 'PUT' && $route === 'admin/supabase-meta') {
   if ($ownerEmail !== '' && !filter_var($ownerEmail, FILTER_VALIDATE_EMAIL)) {
     cbt_json(['success' => false, 'error' => 'Format email tidak valid.'], 400);
   }
-  $meta = json_encode([
-    'projectName' => $projectName,
-    'ownerEmail' => $ownerEmail,
-    'updatedAt' => cbt_now_iso()
-  ], JSON_UNESCAPED_UNICODE);
+  $curRow = $pdo->query("SELECT meta_json FROM config WHERE id = 1 LIMIT 1")->fetch();
+  $existingMeta = ($curRow && !empty($curRow['meta_json'])) ? json_decode((string)$curRow['meta_json'], true) : [];
+  if (!is_array($existingMeta)) $existingMeta = [];
+  $existingMeta['projectName'] = $projectName;
+  $existingMeta['ownerEmail'] = $ownerEmail;
+  $existingMeta['updatedAt'] = cbt_now_iso();
+  $meta = json_encode($existingMeta, JSON_UNESCAPED_UNICODE);
   $pdo->prepare("UPDATE config SET meta_json = ?, updated_at = NOW() WHERE id = 1")->execute([$meta]);
   cbt_json(['success' => true, 'projectInfo' => $getProjectInfo(), 'message' => 'Informasi database berhasil disimpan.']);
 }
@@ -671,14 +769,7 @@ if ($method === 'POST' && $route === 'admin/database/reset') {
   $pdo->exec("DELETE FROM mapel");
   $pdo->exec("DELETE FROM siswa");
 
-  $essayDir = dirname(__DIR__) . '/uploads/essay';
-  if (is_dir($essayDir)) {
-    foreach (glob($essayDir . '/*') ?: [] as $f) {
-      if (is_file($f) && basename($f) !== '.htaccess') {
-        @unlink($f);
-      }
-    }
-  }
+  cbt_delete_essay_files();
 
   cbt_json([
     'success' => true,
@@ -924,6 +1015,7 @@ if ($method === 'POST' && $route === 'admin/siswa/bulk-delete') {
     $pdo->prepare("DELETE FROM hasil WHERE nis IN ($ph)")->execute($chunk);
     $pdo->prepare("DELETE FROM siswa WHERE nis IN ($ph)")->execute($chunk);
   }
+  cbt_delete_essay_files(null, $uniqueNis);
   cbt_json(['success' => true, 'deletedCount' => count($uniqueNis)]);
 }
 
@@ -932,6 +1024,7 @@ if ($method === 'POST' && $route === 'admin/siswa/delete-all') {
   $pdo->exec("DELETE FROM sesi_ujian");
   $pdo->exec("DELETE FROM hasil");
   $pdo->exec("DELETE FROM siswa");
+  cbt_delete_essay_files();
   cbt_json(['success' => true, 'message' => 'Seluruh data siswa berhasil dihapus dari database.']);
 }
 
@@ -960,6 +1053,7 @@ if ($method === 'DELETE' && preg_match('#^admin/siswa/([^/]+)$#', $route, $m)) {
   $pdo->prepare("DELETE FROM sesi_ujian WHERE nis = ?")->execute([$nis]);
   $pdo->prepare("DELETE FROM hasil WHERE nis = ?")->execute([$nis]);
   $pdo->prepare("DELETE FROM siswa WHERE nis = ?")->execute([$nis]);
+  cbt_delete_essay_files(null, [$nis]);
   cbt_json(['success' => true]);
 }
 
@@ -1070,7 +1164,171 @@ if ($method === 'DELETE' && preg_match('#^admin/mapel/([^/]+)$#', $route, $m)) {
   $pdo->prepare("DELETE FROM sesi_ujian WHERE id_mapel = ?")->execute([$id]);
   $pdo->prepare("DELETE FROM hasil WHERE id_mapel = ?")->execute([$id]);
   $pdo->prepare("DELETE FROM mapel WHERE id_mapel = ?")->execute([$id]);
+  cbt_delete_essay_files([$id]);
   cbt_json(['success' => true]);
+}
+
+// =========================================================================
+// 6B. ADMIN MASTER TINGKAT CRUD
+// =========================================================================
+
+$buildAdminTingkatPayload = function () use ($pdo): array {
+  $list = cbt_get_master_tingkat($pdo);
+  $siswaCounts = [];
+  foreach ($pdo->query("SELECT tingkat, COUNT(*) AS cnt FROM siswa GROUP BY tingkat")->fetchAll() as $r) {
+    $siswaCounts[(string)$r['tingkat']] = (int)$r['cnt'];
+  }
+  $mapelCounts = [];
+  foreach ($pdo->query("SELECT tingkat, COUNT(*) AS cnt FROM mapel GROUP BY tingkat")->fetchAll() as $r) {
+    $mapelCounts[(string)$r['tingkat']] = (int)$r['cnt'];
+  }
+  $soalCounts = [];
+  foreach ($pdo->query("SELECT tingkat, COUNT(*) AS cnt FROM soal GROUP BY tingkat")->fetchAll() as $r) {
+    $soalCounts[(string)$r['tingkat']] = (int)$r['cnt'];
+  }
+
+  $knownKeys = [];
+  $enriched = [];
+  foreach ($list as $t) {
+    $k = $t['id_tingkat'];
+    $knownKeys[strtolower($k)] = true;
+    $enriched[] = array_merge($t, [
+      'jumlahSiswa' => $siswaCounts[$k] ?? 0,
+      'jumlahMapel' => $mapelCounts[$k] ?? 0,
+      'jumlahSoal' => $soalCounts[$k] ?? 0
+    ]);
+  }
+
+  $extraKeys = [];
+  foreach (array_unique(array_merge(array_keys($siswaCounts), array_keys($mapelCounts), array_keys($soalCounts))) as $ek) {
+    $ekTrim = trim((string)$ek);
+    if ($ekTrim !== '' && !isset($knownKeys[strtolower($ekTrim)])) {
+      $extraKeys[] = $ekTrim;
+    }
+  }
+  sort($extraKeys, SORT_NATURAL | SORT_FLAG_CASE);
+
+  return [
+    'success' => true,
+    'data' => $enriched,
+    'detectedExtraTingkat' => $extraKeys
+  ];
+};
+
+if ($method === 'GET' && $route === 'admin/tingkat') {
+  $requireStaffRead();
+  cbt_json($buildAdminTingkatPayload());
+}
+
+if ($method === 'POST' && $route === 'admin/tingkat/preset') {
+  $requireAdmin();
+  $body = cbt_read_json();
+  $preset = trim((string)($body['preset'] ?? 'sma_smk'));
+  $saved = cbt_save_master_tingkat($pdo, cbt_get_tingkat_preset($preset));
+  cbt_json(array_merge($buildAdminTingkatPayload(), ['message' => 'Preset tingkat berhasil diterapkan.', 'saved' => $saved]));
+}
+
+if ($method === 'POST' && $route === 'admin/tingkat') {
+  $requireAdmin();
+  $body = cbt_read_json();
+  $idTingkat = substr(trim((string)($body['id_tingkat'] ?? '')), 0, 16);
+  $namaTingkat = trim((string)($body['nama_tingkat'] ?? ''));
+  if ($idTingkat === '' || preg_match('#[/?\\\\]#', $idTingkat)) {
+    cbt_json(['success' => false, 'error' => 'Kode/ID Tingkat wajib diisi (maks 16 karakter tanpa / atau ?).'], 400);
+  }
+  if ($namaTingkat === '') {
+    $namaTingkat = 'Tingkat ' . $idTingkat;
+  }
+  $list = cbt_get_master_tingkat($pdo);
+  foreach ($list as $existing) {
+    if (strcasecmp($existing['id_tingkat'], $idTingkat) === 0) {
+      cbt_json(['success' => false, 'error' => "Kode Tingkat \"{$idTingkat}\" sudah terdaftar."], 400);
+    }
+  }
+  $maxUrutan = 0;
+  foreach ($list as $existing) {
+    if ((int)$existing['urutan'] > $maxUrutan) $maxUrutan = (int)$existing['urutan'];
+  }
+  $urutan = isset($body['urutan']) && is_numeric($body['urutan']) ? max(1, (int)$body['urutan']) : ($maxUrutan + 1);
+  $status = (strtolower(trim((string)($body['status'] ?? 'Aktif'))) === 'nonaktif') ? 'Nonaktif' : 'Aktif';
+  $list[] = [
+    'id_tingkat' => $idTingkat,
+    'nama_tingkat' => $namaTingkat,
+    'urutan' => $urutan,
+    'status' => $status
+  ];
+  cbt_save_master_tingkat($pdo, $list);
+  cbt_json(array_merge($buildAdminTingkatPayload(), ['message' => "Tingkat \"{$namaTingkat}\" berhasil ditambahkan."]));
+}
+
+if ($method === 'PUT' && preg_match('#^admin/tingkat/([^/]+)$#', $route, $m)) {
+  $requireAdmin();
+  $oldId = urldecode($m[1]);
+  $body = cbt_read_json();
+  $list = cbt_get_master_tingkat($pdo);
+
+  $foundIdx = -1;
+  foreach ($list as $idx => $item) {
+    if ($item['id_tingkat'] === $oldId) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx < 0) {
+    cbt_json(['success' => false, 'error' => 'Data tingkat tidak ditemukan.'], 404);
+  }
+
+  $newId = isset($body['id_tingkat']) ? substr(trim((string)$body['id_tingkat']), 0, 16) : $oldId;
+  if ($newId === '' || preg_match('#[/?\\\\]#', $newId)) {
+    cbt_json(['success' => false, 'error' => 'Kode/ID Tingkat tidak valid.'], 400);
+  }
+  if (strcasecmp($newId, $oldId) !== 0) {
+    foreach ($list as $idx => $item) {
+      if ($idx !== $foundIdx && strcasecmp($item['id_tingkat'], $newId) === 0) {
+        cbt_json(['success' => false, 'error' => "Kode Tingkat \"{$newId}\" sudah digunakan oleh data lain."], 400);
+      }
+    }
+  }
+
+  $namaTingkat = trim((string)($body['nama_tingkat'] ?? $list[$foundIdx]['nama_tingkat']));
+  if ($namaTingkat === '') $namaTingkat = 'Tingkat ' . $newId;
+  $urutan = isset($body['urutan']) && is_numeric($body['urutan']) ? max(1, (int)$body['urutan']) : (int)$list[$foundIdx]['urutan'];
+  $status = isset($body['status'])
+    ? ((strtolower(trim((string)$body['status'])) === 'nonaktif') ? 'Nonaktif' : 'Aktif')
+    : $list[$foundIdx]['status'];
+
+  $list[$foundIdx] = [
+    'id_tingkat' => $newId,
+    'nama_tingkat' => $namaTingkat,
+    'urutan' => $urutan,
+    'status' => $status
+  ];
+
+  $cascade = ($body['cascadeRename'] ?? true) !== false;
+  if ($newId !== $oldId && $cascade) {
+    $pdo->prepare("UPDATE siswa SET tingkat = ?, updated_at = NOW() WHERE tingkat = ?")->execute([$newId, $oldId]);
+    $pdo->prepare("UPDATE mapel SET tingkat = ?, updated_at = NOW() WHERE tingkat = ?")->execute([$newId, $oldId]);
+    $pdo->prepare("UPDATE soal SET tingkat = ? WHERE tingkat = ?")->execute([$newId, $oldId]);
+    $pdo->prepare("UPDATE hasil SET tingkat = ? WHERE tingkat = ?")->execute([$newId, $oldId]);
+  }
+
+  cbt_save_master_tingkat($pdo, $list);
+  cbt_json(array_merge($buildAdminTingkatPayload(), ['message' => "Tingkat \"{$namaTingkat}\" berhasil diperbarui."]));
+}
+
+if ($method === 'DELETE' && preg_match('#^admin/tingkat/([^/]+)$#', $route, $m)) {
+  $requireAdmin();
+  $targetId = urldecode($m[1]);
+  $list = cbt_get_master_tingkat($pdo);
+  if (count($list) <= 1) {
+    cbt_json(['success' => false, 'error' => 'Minimal harus ada 1 Master Tingkat yang tersisa.'], 400);
+  }
+  $nextList = array_values(array_filter($list, fn($item) => $item['id_tingkat'] !== $targetId));
+  if (count($nextList) === count($list)) {
+    cbt_json(['success' => false, 'error' => 'Data tingkat tidak ditemukan.'], 404);
+  }
+  cbt_save_master_tingkat($pdo, $nextList);
+  cbt_json(array_merge($buildAdminTingkatPayload(), ['message' => "Tingkat \"{$targetId}\" berhasil dihapus dari daftar Master Tingkat."]));
 }
 
 // =========================================================================
@@ -1209,6 +1467,7 @@ if ($method === 'POST' && $route === 'admin/soal/bulk-delete') {
     $ph = implode(',', array_fill(0, count($chunk), '?'));
     $pdo->prepare("DELETE FROM soal WHERE id IN ($ph)")->execute($chunk);
   }
+  cbt_delete_essay_files(null, null, array_map('strval', $uniqueIds));
   cbt_json(['success' => true, 'deletedCount' => count($uniqueIds)]);
 }
 
@@ -1255,6 +1514,7 @@ if ($method === 'DELETE' && preg_match('#^admin/soal/(\d+)$#', $route, $m)) {
   $requireAdmin();
   $id = (int)$m[1];
   $pdo->prepare("DELETE FROM soal WHERE id = ?")->execute([$id]);
+  cbt_delete_essay_files(null, null, [(string)$id]);
   cbt_json(['success' => true]);
 }
 
@@ -1268,13 +1528,14 @@ if ($method === 'GET' && $route === 'admin/ai/status') {
   cbt_json([
     'success' => true,
     'configured' => $key !== '',
-    'primaryModel' => 'gemini-2.5-flash',
-    'fallbackModel' => 'gemini-2.0-flash'
+    'primaryModel' => 'gemini-4-hydrogen',
+    'fallbackModel' => 'gemini-3.5-flash-lite'
   ]);
 }
 
 if ($method === 'POST' && $route === 'admin/ai/generate-soal') {
   $requireAdmin();
+  @set_time_limit(90);
   $apiKey = trim((string)($cfg['gemini_api_key'] ?? ''));
   if ($apiKey === '') {
     cbt_json([
@@ -1349,33 +1610,282 @@ if ($method === 'POST' && $route === 'admin/ai/generate-soal') {
     . ($stimulus !== '' ? "Konteks: {$stimulus}\n" : '')
     . "Jangan sertakan nomor soal di awal pertanyaan. Kembalikan hanya JSON valid.";
 
-  $model = 'gemini-2.5-flash';
-  $ch = curl_init("https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . urlencode($apiKey));
-  curl_setopt_array($ch, [
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_POST => true,
-    CURLOPT_TIMEOUT => 30,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-    CURLOPT_POSTFIELDS => json_encode([
-      'contents' => [['parts' => [['text' => $prompt]]]],
-      'generationConfig' => ['responseMimeType' => 'application/json']
-    ])
-  ]);
-  $respRaw = curl_exec($ch);
-  $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-  $curlErr = curl_error($ch);
-  curl_close($ch);
+  if ($tipe === 'pg') {
+    $itemSchema = [
+      'type' => 'OBJECT',
+      'properties' => [
+        'pertanyaan' => ['type' => 'STRING'],
+        'opsiA' => ['type' => 'STRING'],
+        'opsiB' => ['type' => 'STRING'],
+        'opsiC' => ['type' => 'STRING'],
+        'opsiD' => ['type' => 'STRING'],
+        'opsiE' => ['type' => 'STRING'],
+        'kunciHuruf' => ['type' => 'STRING'],
+        'taksonomi' => ['type' => 'STRING'],
+        'pembahasan' => ['type' => 'STRING']
+      ],
+      'required' => ['pertanyaan', 'opsiA', 'opsiB', 'opsiC', 'opsiD', 'opsiE', 'kunciHuruf', 'pembahasan']
+    ];
+  } elseif ($tipe === 'pg_kompleks') {
+    $itemSchema = [
+      'type' => 'OBJECT',
+      'properties' => [
+        'pertanyaan' => ['type' => 'STRING'],
+        'opsiA' => ['type' => 'STRING'],
+        'opsiB' => ['type' => 'STRING'],
+        'opsiC' => ['type' => 'STRING'],
+        'opsiD' => ['type' => 'STRING'],
+        'opsiE' => ['type' => 'STRING'],
+        'kunciHurufList' => ['type' => 'ARRAY', 'items' => ['type' => 'STRING']],
+        'taksonomi' => ['type' => 'STRING'],
+        'pembahasan' => ['type' => 'STRING']
+      ],
+      'required' => ['pertanyaan', 'opsiA', 'opsiB', 'opsiC', 'opsiD', 'opsiE', 'kunciHurufList', 'pembahasan']
+    ];
+  } elseif ($tipe === 'pg_kategori') {
+    $itemSchema = [
+      'type' => 'OBJECT',
+      'properties' => [
+        'pertanyaan' => ['type' => 'STRING'],
+        'pernyataanList' => [
+          'type' => 'ARRAY',
+          'items' => [
+            'type' => 'OBJECT',
+            'properties' => [
+              'pernyataan' => ['type' => 'STRING'],
+              'kunci' => ['type' => 'STRING']
+            ],
+            'required' => ['pernyataan', 'kunci']
+          ]
+        ],
+        'taksonomi' => ['type' => 'STRING'],
+        'pembahasan' => ['type' => 'STRING']
+      ],
+      'required' => ['pertanyaan', 'pernyataanList', 'pembahasan']
+    ];
+  } elseif ($tipe === 'menjodohkan') {
+    $itemSchema = [
+      'type' => 'OBJECT',
+      'properties' => [
+        'pertanyaan' => ['type' => 'STRING'],
+        'pasangan' => [
+          'type' => 'ARRAY',
+          'items' => [
+            'type' => 'OBJECT',
+            'properties' => [
+              'kiri' => ['type' => 'STRING'],
+              'kanan' => ['type' => 'STRING']
+            ],
+            'required' => ['kiri', 'kanan']
+          ]
+        ],
+        'pengecohKanan' => ['type' => 'ARRAY', 'items' => ['type' => 'STRING']],
+        'taksonomi' => ['type' => 'STRING'],
+        'pembahasan' => ['type' => 'STRING']
+      ],
+      'required' => ['pertanyaan', 'pasangan', 'pengecohKanan', 'pembahasan']
+    ];
+  } else {
+    $itemSchema = [
+      'type' => 'OBJECT',
+      'properties' => [
+        'pertanyaan' => ['type' => 'STRING'],
+        'kataKunciPenilaian' => ['type' => 'STRING'],
+        'rubrikSingkat' => ['type' => 'STRING'],
+        'taksonomi' => ['type' => 'STRING'],
+        'pembahasan' => ['type' => 'STRING']
+      ],
+      'required' => ['pertanyaan', 'kataKunciPenilaian', 'rubrikSingkat', 'pembahasan']
+    ];
+  }
 
-  if ($respRaw === false || $httpCode >= 400) {
-    cbt_json(['success' => false, 'error' => 'Gagal menghubungi Gemini API (' . ($curlErr ?: "HTTP {$httpCode}") . ').'], 502);
+  $responseSchema = [
+    'type' => 'OBJECT',
+    'properties' => [
+      'questions' => [
+        'type' => 'ARRAY',
+        'items' => $itemSchema
+      ]
+    ],
+    'required' => ['questions']
+  ];
+
+  $extractQuestionList = static function (string $rawText): array {
+    $clean = trim($rawText);
+    $clean = preg_replace('/^\xEF\xBB\xBF/', '', $clean) ?? $clean;
+    if (preg_match('/^```(?:json)?\s*([\s\S]*?)\s*```$/i', $clean, $m)) {
+      $clean = trim($m[1]);
+    }
+    $decoded = json_decode($clean, true);
+    if (!is_array($decoded)) {
+      $firstObj = strpos($clean, '{');
+      $lastObj = strrpos($clean, '}');
+      if ($firstObj !== false && $lastObj !== false && $lastObj > $firstObj) {
+        $decoded = json_decode(substr($clean, $firstObj, $lastObj - $firstObj + 1), true);
+      }
+    }
+    if (!is_array($decoded)) {
+      $firstArr = strpos($clean, '[');
+      $lastArr = strrpos($clean, ']');
+      if ($firstArr !== false && $lastArr !== false && $lastArr > $firstArr) {
+        $decoded = json_decode(substr($clean, $firstArr, $lastArr - $firstArr + 1), true);
+      }
+    }
+    if (!is_array($decoded)) {
+      return [];
+    }
+    foreach (['questions', 'soal', 'items', 'data'] as $key) {
+      if (isset($decoded[$key]) && is_array($decoded[$key])) {
+        return array_values(array_filter($decoded[$key], 'is_array'));
+      }
+    }
+    if (isset($decoded[0]) && is_array($decoded[0])) {
+      return array_values(array_filter($decoded, 'is_array'));
+    }
+    return [];
+  };
+
+  $modelConfigs = [
+    [
+      'model' => 'gemini-4-hydrogen',
+      'attempts' => 2,
+      'generationConfig' => [
+        'responseMimeType' => 'application/json',
+        'responseSchema' => $responseSchema,
+        'thinkingConfig' => ['thinkingLevel' => ($diff === 'sulit' ? 'MEDIUM' : 'LOW')]
+      ]
+    ],
+    [
+      'model' => 'gemini-3.5-flash-lite',
+      'attempts' => 2,
+      'generationConfig' => [
+        'responseMimeType' => 'application/json',
+        'responseSchema' => $responseSchema
+      ]
+    ]
+  ];
+
+  $usedModel = $modelConfigs[0]['model'];
+  $respRaw = false;
+  $httpCode = 0;
+  $curlErr = '';
+  $lastApiMsg = '';
+  $lastFinishReason = '';
+  $rawList = [];
+
+  foreach ($modelConfigs as $candidateCfg) {
+    $candidateModel = $candidateCfg['model'];
+    $maxAttempts = max(1, (int)($candidateCfg['attempts'] ?? 1));
+    $stopAll = false;
+
+    for ($attempt = 0; $attempt < $maxAttempts; $attempt++) {
+      if ($attempt > 0) {
+        usleep((int)(1200000 * $attempt));
+      }
+      $ch = curl_init("https://generativelanguage.googleapis.com/v1beta/models/{$candidateModel}:generateContent?key=" . urlencode($apiKey));
+      curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 35,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS => json_encode([
+          'contents' => [['parts' => [['text' => $prompt]]]],
+          'generationConfig' => $candidateCfg['generationConfig']
+        ], JSON_UNESCAPED_UNICODE)
+      ]);
+      $respRaw = curl_exec($ch);
+      $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+      $curlErr = curl_error($ch);
+      curl_close($ch);
+
+      if ($respRaw === false || $curlErr !== '') {
+        $stopAll = true;
+        break;
+      }
+
+      if ($httpCode >= 200 && $httpCode < 300) {
+        $apiJson = json_decode((string)$respRaw, true);
+        $candidate0 = is_array($apiJson['candidates'][0] ?? null) ? $apiJson['candidates'][0] : [];
+        $lastFinishReason = (string)($candidate0['finishReason'] ?? '');
+        $parts = is_array($candidate0['content']['parts'] ?? null) ? $candidate0['content']['parts'] : [];
+        $nonThoughtChunks = [];
+        $allTextChunks = [];
+        foreach ($parts as $part) {
+          if (!is_array($part) || !isset($part['text'])) continue;
+          $t = (string)$part['text'];
+          $allTextChunks[] = $t;
+          if (empty($part['thought'])) {
+            $nonThoughtChunks[] = $t;
+          }
+        }
+        $textOut = count($nonThoughtChunks) > 0
+          ? implode("\n", $nonThoughtChunks)
+          : implode("\n", $allTextChunks);
+
+        $parsedList = $extractQuestionList($textOut);
+        if (count($parsedList) > 0) {
+          $rawList = $parsedList;
+          $usedModel = $candidateModel;
+          $stopAll = true;
+          break;
+        }
+        $lastApiMsg = $lastFinishReason !== ''
+          ? "Respons AI belum berformat daftar soal (finishReason: {$lastFinishReason})"
+          : 'Respons AI belum berformat daftar soal JSON yang valid';
+        break;
+      }
+
+      $errParsed = is_string($respRaw) ? json_decode($respRaw, true) : null;
+      $lastApiMsg = (string)($errParsed['error']['message'] ?? '');
+
+      if ($httpCode === 401 || $httpCode === 403) {
+        $stopAll = true;
+        break;
+      }
+
+      $isTransient = in_array($httpCode, [429, 500, 502, 503, 504], true);
+      if (!$isTransient) {
+        break;
+      }
+    }
+
+    if ($stopAll) {
+      break;
+    }
+    usleep(800000);
   }
-  $apiJson = json_decode((string)$respRaw, true);
-  $textOut = $apiJson['candidates'][0]['content']['parts'][0]['text'] ?? '';
-  $parsed = json_decode((string)$textOut, true);
-  $rawList = is_array($parsed['questions'] ?? null) ? $parsed['questions'] : [];
+
   if (count($rawList) === 0) {
-    cbt_json(['success' => false, 'error' => 'AI tidak mengembalikan daftar soal yang valid.'], 500);
+    if ($curlErr !== '') {
+      cbt_json([
+        'success' => false,
+        'error' => 'Server hosting memblokir atau gagal menjangkau Gemini API (' . $curlErr . '). Periksa ekstensi php-curl atau firewall outbound pada hosting Anda, atau gunakan fitur Import Excel/Word.'
+      ], 502);
+    }
+    if ($httpCode === 503) {
+      cbt_json([
+        'success' => false,
+        'error' => 'Server Gemini AI sedang mengalami lonjakan antrean sementara (HTTP 503). Sistem sudah mencoba ulang otomatis namun server AI masih sibuk—tunggu 15–30 detik lalu klik Buat Soal lagi, atau kurangi jumlah soal menjadi 3–5 butir.'
+      ], 503);
+    }
+    if ($httpCode === 429) {
+      cbt_json([
+        'success' => false,
+        'error' => 'Batas permintaan (kuota/rate limit) API Key Gemini tercapai sementara (HTTP 429). Tunggu 1 menit lalu coba lagi atau periksa kuota API Key Anda.'
+      ], 429);
+    }
+    if ($httpCode >= 400) {
+      $detail = $lastApiMsg !== '' ? "HTTP {$httpCode}: {$lastApiMsg}" : "HTTP {$httpCode}";
+      cbt_json(['success' => false, 'error' => 'Gagal menghubungi Gemini API (' . $detail . ').'], 502);
+    }
+    $reasonSuffix = $lastApiMsg !== '' ? " ({$lastApiMsg})" : '';
+    cbt_json([
+      'success' => false,
+      'error' => 'AI tidak mengembalikan daftar soal yang valid' . $reasonSuffix . '. Coba perjelas topik atau kurangi jumlah soal per generate (misal 5 soal).'
+    ], 500);
   }
+  $model = $usedModel;
 
   $letters = ['A', 'B', 'C', 'D', 'E'];
   $drafts = [];
@@ -1518,9 +2028,11 @@ if ($method === 'POST' && $route === 'admin/results/reset') {
   if ($mapelId !== '') {
     $pdo->prepare("DELETE FROM hasil WHERE nis = ? AND id_mapel = ?")->execute([$nis, $mapelId]);
     $pdo->prepare("DELETE FROM sesi_ujian WHERE nis = ? AND id_mapel = ?")->execute([$nis, $mapelId]);
+    cbt_delete_essay_files([$mapelId], [$nis]);
   } else {
     $pdo->prepare("DELETE FROM hasil WHERE nis = ?")->execute([$nis]);
     $pdo->prepare("DELETE FROM sesi_ujian WHERE nis = ?")->execute([$nis]);
+    cbt_delete_essay_files(null, [$nis]);
   }
   $pdo->prepare("UPDATE siswa SET status_blokir = '', pelanggaran = 0, updated_at = NOW() WHERE nis = ?")->execute([$nis]);
   cbt_json(['success' => true, 'message' => "Status ujian siswa NIS {$nis} berhasil direset."]);
@@ -1538,15 +2050,18 @@ if ($method === 'POST' && $route === 'admin/results/delete') {
     $pdo->prepare("DELETE FROM sesi_ujian WHERE nis = ?")->execute([$nis]);
     $pdo->prepare("DELETE FROM hasil WHERE nis = ?")->execute([$nis]);
     $pdo->prepare("DELETE FROM siswa WHERE nis = ?")->execute([$nis]);
+    cbt_delete_essay_files(null, [$nis]);
     cbt_json(['success' => true, 'message' => "Data siswa NIS {$nis} beserta seluruh hasil ujiannya berhasil dihapus."]);
   }
 
   if ($mapelId !== '') {
     $pdo->prepare("DELETE FROM hasil WHERE nis = ? AND id_mapel = ?")->execute([$nis, $mapelId]);
     $pdo->prepare("DELETE FROM sesi_ujian WHERE nis = ? AND id_mapel = ?")->execute([$nis, $mapelId]);
+    cbt_delete_essay_files([$mapelId], [$nis]);
   } else {
     $pdo->prepare("DELETE FROM hasil WHERE nis = ?")->execute([$nis]);
     $pdo->prepare("DELETE FROM sesi_ujian WHERE nis = ?")->execute([$nis]);
+    cbt_delete_essay_files(null, [$nis]);
   }
   $pdo->prepare("UPDATE siswa SET status_blokir = '', pelanggaran = 0, updated_at = NOW() WHERE nis = ?")->execute([$nis]);
   cbt_json(['success' => true, 'message' => "Data hasil ujian siswa NIS {$nis} berhasil dihapus."]);
@@ -1580,6 +2095,7 @@ if ($method === 'POST' && $route === 'admin/results/bulk-delete') {
     $delH->execute([$n, $m]);
     $delS->execute([$n, $m]);
   }
+  cbt_delete_essay_files(null, null, null, array_values($pairs));
   $updSiswa = $pdo->prepare("UPDATE siswa SET status_blokir = '', pelanggaran = 0, updated_at = NOW() WHERE nis = ?");
   foreach (array_keys($affectedNis) as $n) {
     $updSiswa->execute([$n]);
@@ -1775,9 +2291,12 @@ if ($method === 'GET' && preg_match('#^student/session/([^/]+)$#', $route, $m)) 
     ];
   }
 
+  $sessionInfo = cbt_resolve_student_session_access($pdo, $fetchConfig(), $siswaRow);
+
   cbt_json([
     'serverTimeIso' => cbt_now_iso(),
     'siswa' => $siswa,
+    'sessionInfo' => $sessionInfo,
     'activeSession' => $activeSession,
     'completedExamIds' => array_map(fn($r) => $r['mapelId'], $results),
     'availableExams' => $availableExams,
@@ -1826,6 +2345,13 @@ if ($method === 'POST' && $route === 'student/start-exam') {
   $stSesi = $pdo->prepare("SELECT * FROM sesi_ujian WHERE nis = ? AND id_mapel = ? LIMIT 1");
   $stSesi->execute([$nis, $mapelId]);
   $existingSesi = $stSesi->fetch();
+
+  if (!$existingSesi) {
+    $sessAccess = cbt_resolve_student_session_access($pdo, $fetchConfig(), $siswaRow);
+    if (!$sessAccess['allowed']) {
+      cbt_json(['error' => $sessAccess['reason'], 'sessionInfo' => $sessAccess], 403);
+    }
+  }
 
   $sisaWaktuDetik = (int)$mapel['durasi'] * 60;
   if ($mapel['autoJadwal'] === 'Otomatis' && !empty($mapel['jadwalSelesai'])) {
@@ -1926,6 +2452,18 @@ if ($method === 'POST' && $route === 'student/update-progress') {
   if ($row) {
     $prev = json_decode((string)($row['jawaban_draft'] ?? '{}'), true);
     if (!is_array($prev)) $prev = [];
+    $removedSoalIds = [];
+    foreach ($jawaban as $qKey => $newVal) {
+      if (isset($prev[$qKey]) && is_array($prev[$qKey]) && (!empty($prev[$qKey]['imageId']) || !empty($prev[$qKey]['imageUrl']))) {
+        $hasImageNow = is_array($newVal) && (!empty($newVal['imageId']) || !empty($newVal['imageUrl']) || !empty($newVal['imageData']));
+        if (!$hasImageNow) {
+          $removedSoalIds[] = (string)$qKey;
+        }
+      }
+    }
+    if ($removedSoalIds) {
+      cbt_delete_essay_files([$mapelId], [$nis], $removedSoalIds);
+    }
     $merged = array_merge($prev, $jawaban);
     $pdo->prepare("UPDATE sesi_ujian SET jawaban_draft = ?, updated_at = NOW() WHERE id = ?")
         ->execute([json_encode($merged ?: new stdClass(), JSON_UNESCAPED_UNICODE), $row['id']]);
@@ -2023,63 +2561,6 @@ if ($method === 'POST' && $route === 'student/trigger-cheat') {
     'message' => 'Kecurangan terdeteksi! Jawaban diriset dan ujian dibatalkan.',
     'result' => cbt_map_hasil($selH->fetch(), [$mapel['id'] => $mapel], [$siswa['NIS'] => $siswa], true)
   ]);
-}
-
-// =========================================================================
-// 11. DEVELOPER CONSOLE ROUTES (EDISI PHP + MYSQL)
-// =========================================================================
-
-if ($method === 'POST' && $route === 'dev/verify-pin') {
-  $body = cbt_read_json();
-  $pin = trim((string)($body['pin'] ?? ''));
-  $expectedPin = (string)($cfg['developer_pin'] ?? '123456');
-  if ($pin === '' || !hash_equals($expectedPin, $pin)) {
-    cbt_json(['success' => false, 'error' => 'PIN salah! Akses ditolak.'], 401);
-  }
-  $devToken = cbt_sign_token([
-    'scope' => 'dev',
-    'iat' => time(),
-    'exp' => time() + 1800
-  ], $secret . '_dev');
-  cbt_json(['success' => true, 'devToken' => $devToken]);
-}
-
-if ($method === 'GET' && $route === 'dev/sql-schema') {
-  $requireDev();
-  $schemaPath = dirname(__DIR__) . '/schema.sql';
-  $sql = is_file($schemaPath) ? file_get_contents($schemaPath) : '-- schema.sql tidak ditemukan';
-  cbt_json(['success' => true, 'sqlSchema' => $sql]);
-}
-
-if ($method === 'POST' && ($route === 'dev/one-click-config' || $route === 'dev/save-supabase-config')) {
-  $requireDev();
-  $tables = ['config', 'siswa', 'mapel', 'soal', 'sesi_ujian', 'hasil'];
-  $missing = [];
-  foreach ($tables as $t) {
-    try {
-      $pdo->query("SELECT 1 FROM `{$t}` LIMIT 1");
-    } catch (Throwable $e) {
-      $missing[] = $t;
-    }
-  }
-  $diagnostics = [
-    'tablesReady' => count($missing) === 0,
-    'missingTables' => $missing
-  ];
-  if ($route === 'dev/one-click-config') {
-    cbt_json([
-      'success' => true,
-      'supabaseUrl' => 'mysql://' . ($cfg['db_host'] ?? 'localhost') . '/' . ($cfg['db_name'] ?? ''),
-      'serviceRoleKey' => 'Configured in api/config.php',
-      'anonKey' => '',
-      'diagnostics' => $diagnostics
-    ]);
-  }
-  cbt_json([
-    'success' => false,
-    'error' => 'Aplikasi ini berjalan pada mode PHP + MySQL. Pengaturan koneksi database diatur langsung di file api/config.php di File Manager InfinityFree.',
-    'diagnostics' => $diagnostics
-  ], 400);
 }
 
 // =========================================================================

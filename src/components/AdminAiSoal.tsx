@@ -30,8 +30,9 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
-import { MataPelajaran, Soal, TipeSoal } from '../types';
+import { MataPelajaran, Soal, TipeSoal, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
+import { fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import { toPlainReadableMath } from '../utils/mathRender';
 import { MathContent } from './MathContent';
 import { NotificationType } from './Notification';
@@ -175,8 +176,14 @@ export const AdminAiSoal: React.FC<AdminAiSoalProps> = ({
   onNavigateToBankSoal
 }) => {
   const [mapelList, setMapelList] = useState<MataPelajaran[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [loadingMapel, setLoadingMapel] = useState(true);
   const [existingSoalCount, setExistingSoalCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    fetchMasterTingkat().then(setTingkatList);
+    return subscribeTingkatUpdates(setTingkatList);
+  }, []);
 
   // Generator configuration state
   const [mapelMode, setMapelMode] = useState<'menu' | 'custom'>('menu');
@@ -730,15 +737,25 @@ export const AdminAiSoal: React.FC<AdminAiSoalProps> = ({
                         className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-600 transition"
                       />
                     </div>
-                    <input
-                      id="ai-custom-tingkat-input"
-                      type="text"
-                      value={customTingkat}
-                      onChange={(e) => setCustomTingkat(e.target.value)}
-                      placeholder="Kelas (misal: X / XI RPL)..."
-                      aria-label="Kelas atau Tingkat Custom"
-                      className="px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-600 transition"
-                    />
+                    <div>
+                      <input
+                        id="ai-custom-tingkat-input"
+                        type="text"
+                        list="ai-tingkat-datalist"
+                        value={customTingkat}
+                        onChange={(e) => setCustomTingkat(e.target.value)}
+                        placeholder={`Tingkat (misal: ${tingkatList[0]?.id_tingkat || '10'} / ${tingkatList[1]?.nama_tingkat || 'Kelas 11'})...`}
+                        aria-label="Kelas atau Tingkat Custom"
+                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-600 transition"
+                      />
+                      <datalist id="ai-tingkat-datalist">
+                        {tingkatList.map((t) => (
+                          <option key={t.id_tingkat} value={t.id_tingkat}>
+                            {t.nama_tingkat}
+                          </option>
+                        ))}
+                      </datalist>
+                    </div>
                   </motion.div>
                 )}
               </AnimatePresence>

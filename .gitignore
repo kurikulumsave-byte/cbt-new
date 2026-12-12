@@ -1,8 +1,6 @@
 node_modules/
 build/
 dist/
-dist-infinityfree/
-dist-infinityfree-php/
 coverage/
 .DS_Store
 *.log

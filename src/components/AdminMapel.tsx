@@ -4,14 +4,16 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { MataPelajaran } from '../types';
+import { MataPelajaran, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import { Plus, Edit, Trash2, Search, BookOpen, Calendar, Clock, RefreshCw, Filter, CalendarClock, List, LayoutGrid } from 'lucide-react';
 import { motion } from 'motion/react';
 
 interface AdminMapelProps {
   onShowNotification: (type: 'success' | 'error' | 'info', text: string) => void;
   userRole?: 'admin' | 'guru';
+  initialFilterTingkat?: string;
 }
 
 function getCurrentWIBLocalInput(): string {
@@ -39,12 +41,13 @@ function formatWIBDisplay(dtStr?: string): string {
   );
 }
 
-export const AdminMapel: React.FC<AdminMapelProps> = ({ onShowNotification, userRole = 'admin' }) => {
+export const AdminMapel: React.FC<AdminMapelProps> = ({ onShowNotification, userRole = 'admin', initialFilterTingkat }) => {
   const isReadOnlyGuru = userRole === 'guru';
   const [mapelList, setMapelList] = useState<MataPelajaran[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
-  const [filterTingkat, setFilterTingkat] = useState('Semua');
+  const [filterTingkat, setFilterTingkat] = useState(initialFilterTingkat || 'Semua');
   const [viewMode, setViewMode] = useState<'list' | 'thumbnail'>(() => {
     if (typeof window === 'undefined') return 'thumbnail';
     try {
@@ -89,13 +92,31 @@ export const AdminMapel: React.FC<AdminMapelProps> = ({ onShowNotification, user
   };
 
   useEffect(() => {
+    if (initialFilterTingkat) {
+      setFilterTingkat(initialFilterTingkat);
+    }
+  }, [initialFilterTingkat]);
+
+  useEffect(() => {
     fetchMapel();
+    fetchMasterTingkat().then(setTingkatList);
+    return subscribeTingkatUpdates(setTingkatList);
   }, []);
+
+  const tingkatFilterOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, mapelList.map((m) => m.tingkat), false),
+    [tingkatList, mapelList]
+  );
+
+  const tingkatFormOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, editingMapel ? [editingMapel.tingkat] : [], true),
+    [tingkatList, editingMapel]
+  );
 
   const handleOpenAddForm = () => {
     setEditingMapel(null);
     setFormNama('');
-    setFormTingkat('10');
+    setFormTingkat(tingkatFormOptions[0]?.value || '10');
     setFormAktif(true);
     setFormAutoJadwal('Otomatis');
     setFormJadwal(getCurrentWIBLocalInput());
@@ -266,9 +287,9 @@ export const AdminMapel: React.FC<AdminMapelProps> = ({ onShowNotification, user
               className="bg-transparent focus:outline-none text-xs text-slate-600 font-medium"
             >
               <option value="Semua">Tingkat: Semua</option>
-              <option value="10">Kelas X (10)</option>
-              <option value="11">Kelas XI (11)</option>
-              <option value="12">Kelas XII (12)</option>
+              {tingkatFilterOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
           </div>
 
@@ -362,9 +383,9 @@ export const AdminMapel: React.FC<AdminMapelProps> = ({ onShowNotification, user
                     onChange={(e) => setFormTingkat(e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-blue-500 text-sm"
                   >
-                    <option value="10">Kelas X (10)</option>
-                    <option value="11">Kelas XI (11)</option>
-                    <option value="12">Kelas XII (12)</option>
+                    {tingkatFormOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                 </div>
 

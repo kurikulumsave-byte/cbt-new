@@ -5,9 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "build:infinityfree": "vite build --outDir dist-infinityfree",
-    "build:infinityfree-php": "VITE_DISABLE_WS=true vite build --outDir dist-infinityfree-php && node scripts/pack-php.mjs",
+    "build": "NODE_ENV=production vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build:hosting": "node scripts/pack-php.mjs --with-build",
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"

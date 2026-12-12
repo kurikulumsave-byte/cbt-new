@@ -4,9 +4,10 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Siswa } from '../types';
+import { Siswa, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import { Plus, Edit, Trash2, Search, User, Filter, RefreshCw, Download, Upload, FileSpreadsheet, ChevronLeft, ChevronRight, AlertTriangle, X, CheckSquare } from 'lucide-react';
 import { motion } from 'motion/react';
 import * as XLSX from 'xlsx';
@@ -23,14 +24,21 @@ interface ParsedSiswaResult {
 }
 
 function normalizeTingkatValue(raw: string): string {
-  const t = raw.trim().toLowerCase();
+  const cleaned = raw.trim();
+  const t = cleaned.toLowerCase();
+  if (!t) return getCachedTingkatList()[0]?.id_tingkat || '10';
+  if (t.includes('xiii') || t === '13') return '13';
   if (t.includes('xii') || t === '12') return '12';
   if (t.includes('xi') || t === '11') return '11';
   if (t === 'x' || t.startsWith('x ') || t === '10') return '10';
-  if (t.includes('12')) return '12';
-  if (t.includes('11')) return '11';
-  if (t.includes('10')) return '10';
-  return '10';
+  if (t.includes('ix') || t === '9') return '9';
+  if (t.includes('viii') || t === '8') return '8';
+  if (t.includes('vii') || t === '7') return '7';
+  const matchedMaster = getCachedTingkatList().find(
+    (m) => m.id_tingkat.toLowerCase() === t || m.nama_tingkat.toLowerCase() === t
+  );
+  if (matchedMaster) return matchedMaster.id_tingkat;
+  return cleaned.slice(0, 16);
 }
 
 function mapRowsToSiswa(rows: any[][]): ParsedSiswaResult {
@@ -210,16 +218,18 @@ const parseExcelWorkbook = (buffer: ArrayBuffer): ParsedSiswaResult => {
 
 interface AdminSiswaProps {
   onShowNotification: (type: 'success' | 'error' | 'info', text: string) => void;
+  initialFilterTingkat?: string;
 }
 
 const PAGE_SIZE = 50;
 
-export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification }) => {
+export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification, initialFilterTingkat }) => {
   const [siswaList, setSiswaList] = useState<Siswa[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [filterKelas, setFilterKelas] = useState('Semua');
-  const [filterTingkat, setFilterTingkat] = useState('Semua');
+  const [filterTingkat, setFilterTingkat] = useState(initialFilterTingkat || 'Semua');
   const [page, setPage] = useState(1);
 
   // Selection, Import Preview & Bulk Delete States
@@ -266,25 +276,46 @@ export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification }) =>
   };
 
   useEffect(() => {
+    if (initialFilterTingkat) {
+      setFilterTingkat(initialFilterTingkat);
+    }
+  }, [initialFilterTingkat]);
+
+  useEffect(() => {
     fetchSiswa();
+    fetchMasterTingkat().then(setTingkatList);
+    const unsubTingkat = subscribeTingkatUpdates(setTingkatList);
     const unsub = realtimeClient.subscribeDebounced(
       (ev) => ev.type === 'db:siswa',
       () => fetchSiswa(),
       1200
     );
-    return () => unsub();
+    return () => {
+      unsub();
+      unsubTingkat();
+    };
   }, []);
 
   useEffect(() => {
     setPage(1);
   }, [search, filterKelas, filterTingkat]);
 
+  const tingkatFilterOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, siswaList.map((s) => s.tingkat), false),
+    [tingkatList, siswaList]
+  );
+
+  const tingkatFormOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, editingSiswa ? [editingSiswa.tingkat] : [], true),
+    [tingkatList, editingSiswa]
+  );
+
   const handleOpenAddForm = () => {
     setEditingSiswa(null);
     setFormNIS('');
     setFormNama('');
     setFormKelas('');
-    setFormTingkat('10');
+    setFormTingkat(tingkatFormOptions[0]?.value || '10');
     setFormKonsentrasi('');
     setIsFormOpen(true);
   };
@@ -596,7 +627,7 @@ export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification }) =>
         <div>
           <h2 className="text-2xl font-bold text-slate-800 font-display">Data Master Siswa</h2>
           <p className="text-sm text-slate-500 tabular-nums">
-            Kelola informasi peserta ujian ({siswaList.length.toLocaleString('id-ID')} siswa terdaftar di Supabase).
+            Kelola informasi peserta ujian ({siswaList.length.toLocaleString('id-ID')} siswa terdaftar di database).
           </p>
         </div>
         <div className="flex flex-wrap gap-2 w-full lg:w-auto">
@@ -682,9 +713,9 @@ export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification }) =>
               className="bg-transparent focus:outline-none text-xs text-slate-600 font-medium"
             >
               <option value="Semua">Tingkat: Semua</option>
-              <option value="10">Kelas X (10)</option>
-              <option value="11">Kelas XI (11)</option>
-              <option value="12">Kelas XII (12)</option>
+              {tingkatFilterOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
           </div>
 
@@ -773,9 +804,9 @@ export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification }) =>
                     onChange={(e) => setFormTingkat(e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-blue-500 text-sm"
                   >
-                    <option value="10">Kelas X (10)</option>
-                    <option value="11">Kelas XI (11)</option>
-                    <option value="12">Kelas XII (12)</option>
+                    {tingkatFormOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                 </div>
 
@@ -873,7 +904,7 @@ export const AdminSiswa: React.FC<AdminSiswaProps> = ({ onShowNotification }) =>
         {loading ? (
           <div className="p-12 text-center text-slate-400 flex flex-col items-center justify-center gap-3">
             <RefreshCw className="w-8 h-8 animate-spin text-blue-600" />
-            <p>Memuat data siswa dari Supabase...</p>
+            <p>Memuat data siswa dari database...</p>
           </div>
         ) : filteredSiswa.length === 0 ? (
           <div className="p-12 text-center text-slate-400">

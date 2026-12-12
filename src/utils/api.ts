@@ -21,10 +21,33 @@ export function getApiBaseUrl(): string {
   }
 }
 
+export function getAppMountBasePath(): string {
+  try {
+    const moduleUrl = import.meta.url;
+    if (moduleUrl) {
+      const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://localhost';
+      const parsed = new URL(moduleUrl, origin);
+      const assetsIdx = parsed.pathname.indexOf('/assets/');
+      if (assetsIdx > 0) {
+        return parsed.pathname.slice(0, assetsIdx).replace(/\/+$/, '');
+      }
+    }
+  } catch {
+    // Ignore URL parse error
+  }
+  return '';
+}
+
 export function resolveApiUrl(pathOrUrl: string): string {
   const base = getApiBaseUrl();
   if (base && pathOrUrl.startsWith('/')) {
     return `${base}${pathOrUrl}`;
+  }
+  if (!base && pathOrUrl.startsWith('/')) {
+    const mountBase = getAppMountBasePath();
+    if (mountBase && pathOrUrl !== mountBase && !pathOrUrl.startsWith(`${mountBase}/`)) {
+      return `${mountBase}${pathOrUrl}`;
+    }
   }
   return pathOrUrl;
 }
@@ -44,10 +67,7 @@ const ENCRYPTED_PATHS = [
   '/api/student/submit-exam',
   '/api/student/log-cheat',
   '/api/student/trigger-cheat',
-  '/api/admin/database/reset',
-  '/api/dev/verify-pin',
-  '/api/dev/one-click-config',
-  '/api/dev/save-supabase-config'
+  '/api/admin/database/reset'
 ];
 
 const IDEMPOTENT_POST_PATHS = [

@@ -6,8 +6,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
-import { apiFetch, getApiBaseUrl } from '../utils/api';
+import { apiFetch, getApiBaseUrl, getAppMountBasePath } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
+import { TingkatKelas } from '../types';
+import { fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import {
   Settings,
   Save,
@@ -34,8 +36,10 @@ import {
   UserCog,
   HardDrive,
   Info,
-  Mail,
-  Pencil
+  Clock,
+  Layers,
+  Download,
+  Package
 } from 'lucide-react';
 
 interface AdminPengaturanProps {
@@ -74,22 +78,14 @@ interface DbMemoryStats {
   };
 }
 
-interface SupabaseProjectInfo {
-  projectRef: string;
-  projectUrl: string;
-  projectName: string;
-  ownerEmail: string;
-  updatedAt?: string | null;
-}
-
 interface DbStats {
   connected: boolean;
-  projectInfo?: SupabaseProjectInfo;
   siswa: number;
   mapel: number;
   soal: number;
   hasil: number;
   sesiAktif: number;
+  availableClasses?: string[];
   memory?: DbMemoryStats;
 }
 
@@ -122,6 +118,18 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
   const [tampilNilai, setTampilNilai] = useState(false);
   const [autoSubmitExit, setAutoSubmitExit] = useState(false);
 
+  // Pengaturan 2 Sesi (Login, Muat Soal & Kirim Jawaban)
+  const [sesiModeAktif, setSesiModeAktif] = useState(false);
+  const [sesiPembagian, setSesiPembagian] = useState<'otomatis' | 'kelas'>('otomatis');
+  const [sesi1Kelas, setSesi1Kelas] = useState<string[]>([]);
+  const [sesiKontrolMode, setSesiKontrolMode] = useState<'manual' | 'jadwal'>('manual');
+  const [sesiAktifManual, setSesiAktifManual] = useState<'1' | '2' | 'semua'>('1');
+  const [sesi1JamMulai, setSesi1JamMulai] = useState('07:30');
+  const [sesi1JamSelesai, setSesi1JamSelesai] = useState('09:30');
+  const [sesi2JamMulai, setSesi2JamMulai] = useState('10:00');
+  const [sesi2JamSelesai, setSesi2JamSelesai] = useState('12:00');
+  const [antreanMuatDanKirimDetik, setAntreanMuatDanKirimDetik] = useState(10);
+
   // Admin & Karyawan Account Management State
   const [staffSummary, setStaffSummary] = useState<StaffCredentialsSummary | null>(null);
   const [credTarget, setCredTarget] = useState<'admin' | 'karyawan'>('admin');
@@ -134,14 +142,8 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
   const [showCurrentPass, setShowCurrentPass] = useState(false);
   const [savingCred, setSavingCred] = useState(false);
 
-  // Supabase Record & Memory Chart State
+  // Database Record & Memory Chart State
   const [dbStats, setDbStats] = useState<DbStats | null>(null);
-  const [editingMeta, setEditingMeta] = useState(false);
-  const editingMetaRef = useRef(false);
-  editingMetaRef.current = editingMeta;
-  const [metaProjectName, setMetaProjectName] = useState('');
-  const [metaOwnerEmail, setMetaOwnerEmail] = useState('');
-  const [savingMeta, setSavingMeta] = useState(false);
   const [memoryChartTab, setMemoryChartTab] = useState<'database' | 'storage'>('database');
   const [hoveredTableKey, setHoveredTableKey] = useState<string | null>(null);
   const [showResetModal, setShowResetModal] = useState(false);
@@ -156,7 +158,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
     if (typeof window === 'undefined') return fallbackSharedUrl;
     const origin = window.location.origin;
     if (origin.includes('localhost') || origin.includes('127.0.0.1')) return fallbackSharedUrl;
-    return origin.replace('://ais-dev-', '://ais-pre-');
+    return `${origin.replace('://ais-dev-', '://ais-pre-')}${getAppMountBasePath()}`;
   });
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedEmbed, setCopiedEmbed] = useState(false);
@@ -169,7 +171,42 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
     return 'iframe';
   });
 
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
+  const [downloadingZip, setDownloadingZip] = useState<'update' | 'full' | null>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
+
+  const isPreviewNodeEnvironment =
+    typeof window !== 'undefined' &&
+    (window.location.hostname.startsWith('ais-') ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1');
+
+  const handleDownloadHostingZip = async (type: 'update' | 'full') => {
+    setDownloadingZip(type);
+    const filename = type === 'full' ? 'cbt-public_html.zip' : 'cbt-update-hosting.zip';
+    try {
+      const res = await apiFetch(`/api/admin/download-hosting-zip?type=${type}`, { timeoutMs: 60000, retries: 0 });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        onShowNotification('error', err?.error || 'Paket ZIP hosting belum tersedia.');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      onShowNotification('success', `File ${filename} berhasil diunduh.`);
+    } catch {
+      onShowNotification('error', 'Gagal mengunduh file paket hosting.');
+    } finally {
+      setDownloadingZip(null);
+    }
+  };
 
   const fetchSettingsAndStats = async () => {
     setLoading(true);
@@ -188,14 +225,24 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
         setLayarPenuhAktif(data.layarPenuhAktif !== false);
         setTampilNilai(!!data.tampilNilai);
         setAutoSubmitExit(!!data.autoSubmitExit);
+        setSesiModeAktif(Boolean(data.sesiModeAktif));
+        setSesiPembagian(data.sesiPembagian === 'kelas' ? 'kelas' : 'otomatis');
+        setSesi1Kelas(Array.isArray(data.sesi1Kelas) ? data.sesi1Kelas : []);
+        setSesiKontrolMode(data.sesiKontrolMode === 'jadwal' ? 'jadwal' : 'manual');
+        setSesiAktifManual(
+          data.sesiAktifManual === '2' || data.sesiAktifManual === 'semua' ? data.sesiAktifManual : '1'
+        );
+        setSesi1JamMulai(data.sesi1JamMulai || '07:30');
+        setSesi1JamSelesai(data.sesi1JamSelesai || '09:30');
+        setSesi2JamMulai(data.sesi2JamMulai || '10:00');
+        setSesi2JamSelesai(data.sesi2JamSelesai || '12:00');
+        setAntreanMuatDanKirimDetik(
+          typeof data.antreanMuatDanKirimDetik === 'number' ? data.antreanMuatDanKirimDetik : 10
+        );
       }
       if (resStats.ok) {
         const stats = await resStats.json();
         setDbStats(stats);
-        if (stats?.projectInfo && !editingMetaRef.current) {
-          setMetaProjectName(stats.projectInfo.projectName || '');
-          setMetaOwnerEmail(stats.projectInfo.ownerEmail || '');
-        }
       }
       if (resCreds.ok) {
         const creds = await resCreds.json();
@@ -206,7 +253,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
         );
       }
     } catch {
-      onShowNotification('error', 'Gagal memuat pengaturan dari database Supabase.');
+      onShowNotification('error', 'Gagal memuat pengaturan dari server database.');
     } finally {
       setLoading(false);
     }
@@ -214,6 +261,8 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
 
   useEffect(() => {
     fetchSettingsAndStats();
+    fetchMasterTingkat().then(setTingkatList);
+    const unsubTingkat = subscribeTingkatUpdates(setTingkatList);
     const unsub = realtimeClient.subscribeDebounced(
       (ev) =>
         ev.type === 'db:config' ||
@@ -225,7 +274,10 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
       () => fetchSettingsAndStats(),
       1800
     );
-    return () => unsub();
+    return () => {
+      unsub();
+      unsubTingkat();
+    };
   }, []);
 
   const handleSwitchCredTarget = (nextTarget: 'admin' | 'karyawan') => {
@@ -236,33 +288,6 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
       setCredNewUsername(
         nextTarget === 'admin' ? staffSummary.adminUsername || 'admin' : staffSummary.karyawanUsername || 'guru'
       );
-    }
-  };
-
-  const handleSaveSupabaseMeta = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingMeta(true);
-    try {
-      const res = await apiFetch('/api/admin/supabase-meta', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectName: metaProjectName.trim(),
-          ownerEmail: metaOwnerEmail.trim()
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        onShowNotification('error', data.error || 'Gagal menyimpan info projek Supabase.');
-        return;
-      }
-      setDbStats((prev) => (prev ? { ...prev, projectInfo: data.projectInfo } : prev));
-      setEditingMeta(false);
-      onShowNotification('success', data.message || 'Info projek Supabase berhasil disimpan.');
-    } catch {
-      onShowNotification('error', 'Gagal terhubung ke server saat menyimpan info projek.');
-    } finally {
-      setSavingMeta(false);
     }
   };
 
@@ -332,12 +357,22 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
           antiKecuranganAktif,
           layarPenuhAktif,
           tampilNilai,
-          autoSubmitExit
+          autoSubmitExit,
+          sesiModeAktif,
+          sesiPembagian,
+          sesi1Kelas,
+          sesiKontrolMode,
+          sesiAktifManual,
+          sesi1JamMulai,
+          sesi1JamSelesai,
+          sesi2JamMulai,
+          sesi2JamSelesai,
+          antreanMuatDanKirimDetik
         })
       });
 
       if (res.ok) {
-        onShowNotification('success', 'Pengaturan identitas & keamanan ujian berhasil disimpan ke Supabase!');
+        onShowNotification('success', 'Pengaturan identitas, keamanan & pembagian 2 sesi berhasil disimpan!');
         onUpdateBranding();
       } else {
         onShowNotification('error', 'Gagal menyimpan pengaturan.');
@@ -897,9 +932,14 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
         <div class="schedule-controls">
           <div class="seg-group" role="tablist" aria-label="Filter Jenjang">
             <button type="button" class="seg-btn active" data-tingkat="all">Semua</button>
-            <button type="button" class="seg-btn" data-tingkat="10">Kelas 10</button>
-            <button type="button" class="seg-btn" data-tingkat="11">Kelas 11</button>
-            <button type="button" class="seg-btn" data-tingkat="12">Kelas 12</button>
+${(tingkatList.filter((t) => String(t.status || 'Aktif').toLowerCase() !== 'nonaktif').length > 0
+  ? tingkatList.filter((t) => String(t.status || 'Aktif').toLowerCase() !== 'nonaktif')
+  : tingkatList)
+  .map(
+    (t) =>
+      `            <button type="button" class="seg-btn" data-tingkat="${escapeHtmlAttr(t.id_tingkat)}">${escapeHtmlAttr(t.nama_tingkat)}</button>`
+  )
+  .join('\n')}
           </div>
           <button type="button" class="btn-refresh" id="btn-reload-schedule">Muat Ulang</button>
         </div>
@@ -1160,7 +1200,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
     <div className="space-y-6">
       <div>
         <h2 className="text-2xl font-bold text-slate-800 font-display">Pengaturan Sekolah & Ujian</h2>
-        <p className="text-sm text-slate-500">Sesuaikan identitas instansi, unggah logo sekolah, dan atur kebijakan keamanan ujian pada database Supabase.</p>
+        <p className="text-sm text-slate-500">Sesuaikan identitas instansi, unggah logo sekolah, dan atur kebijakan keamanan ujian pada sistem.</p>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -1307,6 +1347,257 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                   />
                   <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-amber-600"></div>
                 </label>
+              </div>
+
+              {/* Pengaturan 2 Sesi (Login, Muat Soal & Kirim Jawaban) */}
+              <div className="bg-indigo-50/50 rounded-xl p-4 border border-indigo-200/80 space-y-4">
+                <div className="flex justify-between items-center gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                      <Layers className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <span className="block text-xs font-bold text-indigo-900 uppercase">
+                        Pengaturan 2 Sesi (Login, Muat Soal &amp; Kirim Jawaban)
+                      </span>
+                      <p className="text-[11px] text-slate-600 leading-relaxed mt-0.5">
+                        Membagi 1.000 siswa menjadi Sesi 1 dan Sesi 2 saat login &amp; muat soal, serta menyebar antrean pengiriman jawaban agar server hosting 5 GB tetap ringan.
+                      </p>
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                    <input
+                      id="settings-2sesi-toggle"
+                      type="checkbox"
+                      checked={sesiModeAktif}
+                      onChange={(e) => setSesiModeAktif(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+
+                {sesiModeAktif && (
+                  <div className="space-y-4 pt-3 border-t border-indigo-200/70">
+                    {/* 1. Metode Pembagian Sesi 1 vs Sesi 2 */}
+                    <div className="space-y-2">
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase">
+                        1. Cara Pembagian Peserta (Sesi 1 &amp; Sesi 2)
+                      </label>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSesiPembagian('otomatis')}
+                          className={`px-3 py-2 rounded-lg border text-left text-xs transition cursor-pointer ${
+                            sesiPembagian === 'otomatis'
+                              ? 'bg-white border-indigo-600 text-indigo-900 font-bold shadow-xs'
+                              : 'bg-white/60 border-slate-200 text-slate-600 hover:bg-white'
+                          }`}
+                        >
+                          Otomatis 50:50 per Kelas
+                          <span className="block text-[10px] font-normal text-slate-500 mt-0.5">
+                            Separuh kelas awal Sesi 1, separuh akhir Sesi 2
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSesiPembagian('kelas')}
+                          className={`px-3 py-2 rounded-lg border text-left text-xs transition cursor-pointer ${
+                            sesiPembagian === 'kelas'
+                              ? 'bg-white border-indigo-600 text-indigo-900 font-bold shadow-xs'
+                              : 'bg-white/60 border-slate-200 text-slate-600 hover:bg-white'
+                          }`}
+                        >
+                          Pilih Manual Kelas Sesi 1
+                          <span className="block text-[10px] font-normal text-slate-500 mt-0.5">
+                            Tentukan kelas Sesi 1, sisanya otomatis Sesi 2
+                          </span>
+                        </button>
+                      </div>
+
+                      {sesiPembagian === 'kelas' && (
+                        <div className="bg-white rounded-lg border border-indigo-100 p-3 space-y-2">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-slate-700">
+                              Klik kelas yang masuk <strong>Sesi 1</strong> ({sesi1Kelas.length} dipilih):
+                            </span>
+                            {sesi1Kelas.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setSesi1Kelas([])}
+                                className="text-[10px] font-bold text-red-600 hover:underline cursor-pointer"
+                              >
+                                Reset Pilihan
+                              </button>
+                            )}
+                          </div>
+                          {dbStats?.availableClasses && dbStats.availableClasses.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                              {dbStats.availableClasses.map((kelasName) => {
+                                const selected = sesi1Kelas.some((k) => k.toLowerCase() === kelasName.toLowerCase());
+                                return (
+                                  <button
+                                    key={kelasName}
+                                    type="button"
+                                    onClick={() =>
+                                      setSesi1Kelas((prev) =>
+                                        selected
+                                          ? prev.filter((k) => k.toLowerCase() !== kelasName.toLowerCase())
+                                          : [...prev, kelasName]
+                                      )
+                                    }
+                                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                                      selected
+                                        ? 'bg-indigo-600 border-indigo-600 text-white'
+                                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {kelasName} {selected ? '(S1)' : '(S2)'}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-400">
+                              Daftar kelas akan muncul otomatis setelah data siswa diimpor.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2. Kontrol Sesi Aktif (Manual vs Jadwal Jam WIB) */}
+                    <div className="space-y-2">
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase">
+                        2. Kontrol Buka Sesi (Login &amp; Muat Soal)
+                      </label>
+                      <div className="inline-flex bg-white p-1 rounded-lg border border-slate-200 w-full sm:w-auto">
+                        <button
+                          type="button"
+                          onClick={() => setSesiKontrolMode('manual')}
+                          className={`flex-1 sm:flex-none px-3 py-1.5 rounded-md text-xs font-bold transition cursor-pointer ${
+                            sesiKontrolMode === 'manual'
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Kontrol Manual Proktor
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSesiKontrolMode('jadwal')}
+                          className={`flex-1 sm:flex-none px-3 py-1.5 rounded-md text-xs font-bold transition cursor-pointer ${
+                            sesiKontrolMode === 'jadwal'
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Jadwal Jam Otomatis (WIB)
+                        </button>
+                      </div>
+
+                      {sesiKontrolMode === 'manual' ? (
+                        <div className="grid grid-cols-3 gap-2">
+                          {[
+                            { val: '1' as const, label: 'Buka Sesi 1', sub: 'Sesi 2 ditahan' },
+                            { val: '2' as const, label: 'Buka Sesi 2', sub: 'Sesi 1 selesai' },
+                            { val: 'semua' as const, label: 'Buka Sesi 1 & 2', sub: 'Semua boleh masuk' }
+                          ].map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => setSesiAktifManual(opt.val)}
+                              className={`p-2.5 rounded-lg border text-center transition cursor-pointer ${
+                                sesiAktifManual === opt.val
+                                  ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-300'
+                              }`}
+                            >
+                              <span className="block text-xs font-bold">{opt.label}</span>
+                              <span
+                                className={`block text-[10px] mt-0.5 ${
+                                  sesiAktifManual === opt.val ? 'text-emerald-100' : 'text-slate-400'
+                                }`}
+                              >
+                                {opt.sub}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white rounded-lg border border-indigo-100 p-3">
+                          <div className="space-y-1.5">
+                            <span className="text-[11px] font-bold text-indigo-800 flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5" />
+                              Jam Login &amp; Muat Soal Sesi 1 (WIB)
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="time"
+                                value={sesi1JamMulai}
+                                onChange={(e) => setSesi1JamMulai(e.target.value)}
+                                className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-mono"
+                              />
+                              <span className="text-xs text-slate-400">s/d</span>
+                              <input
+                                type="time"
+                                value={sesi1JamSelesai}
+                                onChange={(e) => setSesi1JamSelesai(e.target.value)}
+                                className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-mono"
+                              />
+                            </div>
+                          </div>
+                          <div className="space-y-1.5">
+                            <span className="text-[11px] font-bold text-indigo-800 flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5" />
+                              Jam Login &amp; Muat Soal Sesi 2 (WIB)
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="time"
+                                value={sesi2JamMulai}
+                                onChange={(e) => setSesi2JamMulai(e.target.value)}
+                                className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-mono"
+                              />
+                              <span className="text-xs text-slate-400">s/d</span>
+                              <input
+                                type="time"
+                                value={sesi2JamSelesai}
+                                onChange={(e) => setSesi2JamSelesai(e.target.value)}
+                                className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-mono"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 3. Sebaran Antrean Muat Soal & Kirim Jawaban */}
+                    <div className="bg-white rounded-lg border border-indigo-100 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <label htmlFor="settings-antrean-detik" className="block text-[11px] font-bold text-slate-700 uppercase">
+                          3. Sebaran Gelombang Muat Soal &amp; Kirim Jawaban
+                        </label>
+                        <p className="text-[10px] text-slate-500 mt-0.5 leading-relaxed">
+                          Menyebar klik Mulai Kerjakan &amp; Serahkan Jawaban ke dalam 2 gelombang jeda pendek agar CPU/RAM hosting tidak macet.
+                        </p>
+                      </div>
+                      <select
+                        id="settings-antrean-detik"
+                        value={antreanMuatDanKirimDetik}
+                        onChange={(e) => setAntreanMuatDanKirimDetik(Number(e.target.value))}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-800 bg-slate-50 shrink-0 cursor-pointer"
+                      >
+                        <option value={0}>0 detik (Langsung)</option>
+                        <option value={5}>Sebar 5 detik</option>
+                        <option value={10}>Sebar 10 detik (Disarankan)</option>
+                        <option value={15}>Sebar 15 detik</option>
+                        <option value={20}>Sebar 20 detik</option>
+                        <option value={30}>Sebar 30 detik</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="pt-4 border-t border-slate-100 flex justify-end">
@@ -1490,15 +1781,15 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
           </div>
         </div>
 
-        {/* Right Column: Supabase Database Record Summary + Memory Usage Charts */}
+        {/* Right Column: Database Record Summary + Memory Usage Charts */}
         <div className="xl:col-span-5 space-y-6">
           <div className="bg-white rounded-2xl shadow-xs border border-slate-200/90 p-6 space-y-5">
             <div className="flex justify-between items-center border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
                 <Database className="w-5 h-5 text-emerald-600" />
                 <div>
-                  <h3 className="text-base font-bold text-slate-800 font-display">Basis Data Supabase</h3>
-                  <p className="text-[11px] text-slate-400">Statistik entitas, penggunaan memori &amp; kapasitas</p>
+                  <h3 className="text-base font-bold text-slate-800 font-display">Status &amp; Statistik Basis Data</h3>
+                  <p className="text-[11px] text-slate-400">Statistik entitas, penggunaan memori &amp; kapasitas hosting</p>
                 </div>
               </div>
               <button
@@ -1510,96 +1801,6 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-blue-600' : ''}`} />
               </button>
             </div>
-
-            {dbStats?.projectInfo && (
-              <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3.5 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-700">
-                      <Database className="w-3.5 h-3.5 shrink-0" />
-                      <span>Identitas Projek Supabase</span>
-                    </div>
-                    <p className="text-sm font-bold text-slate-900 truncate">
-                      {dbStats.projectInfo.projectName || dbStats.projectInfo.projectRef || 'Projek Supabase'}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
-                      <span className="inline-flex items-center gap-1 font-mono text-[10px] bg-white px-2 py-0.5 rounded-md border border-emerald-200/70 text-slate-700">
-                        ID: {dbStats.projectInfo.projectRef || '-'}
-                      </span>
-                      <span className="inline-flex items-center gap-1 min-w-0">
-                        <Mail className="w-3 h-3 text-emerald-600 shrink-0" />
-                        <span className="truncate font-medium text-slate-700">
-                          {dbStats.projectInfo.ownerEmail || 'Email belum diatur'}
-                        </span>
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    id="btn-edit-supabase-meta"
-                    type="button"
-                    onClick={() => {
-                      setMetaProjectName(dbStats.projectInfo?.projectName || '');
-                      setMetaOwnerEmail(dbStats.projectInfo?.ownerEmail || '');
-                      setEditingMeta((prev) => !prev);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-200 bg-white hover:bg-emerald-50 text-[11px] font-semibold text-emerald-800 transition cursor-pointer shrink-0"
-                  >
-                    <Pencil className="w-3 h-3" />
-                    <span>{editingMeta ? 'Tutup' : 'Edit'}</span>
-                  </button>
-                </div>
-
-                {editingMeta && (
-                  <form onSubmit={handleSaveSupabaseMeta} className="pt-2.5 border-t border-emerald-200/70 space-y-2.5">
-                    <div>
-                      <label htmlFor="input-supabase-project-name" className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
-                        Nama Projek Supabase
-                      </label>
-                      <input
-                        id="input-supabase-project-name"
-                        type="text"
-                        placeholder="Contoh: CBT SMA Negeri 1"
-                        value={metaProjectName}
-                        onChange={(e) => setMetaProjectName(e.target.value)}
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="input-supabase-owner-email" className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
-                        Email Akun Supabase
-                      </label>
-                      <input
-                        id="input-supabase-owner-email"
-                        type="email"
-                        placeholder="Contoh: kurikulumsave@gmail.com"
-                        value={metaOwnerEmail}
-                        onChange={(e) => setMetaOwnerEmail(e.target.value)}
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        disabled={savingMeta}
-                        onClick={() => setEditingMeta(false)}
-                        className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                      >
-                        Batal
-                      </button>
-                      <button
-                        id="btn-save-supabase-meta"
-                        type="submit"
-                        disabled={savingMeta}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-semibold cursor-pointer"
-                      >
-                        <Save className="w-3 h-3" />
-                        <span>{savingMeta ? 'Menyimpan...' : 'Simpan Info'}</span>
-                      </button>
-                    </div>
-                  </form>
-                )}
-              </div>
-            )}
 
             <div className="grid grid-cols-2 gap-3 tabular-nums">
               <div className="p-3.5 rounded-xl bg-slate-50/90 border border-slate-200/70">
@@ -1653,7 +1854,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
               </span>
             </div>
 
-            {/* Supabase Memory & Storage Chart Section */}
+            {/* Database & Storage Chart Section */}
             {dbStats?.memory && (() => {
               const mem = dbStats.memory;
               const isDbTab = memoryChartTab === 'database';
@@ -1692,7 +1893,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                           isDbTab ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                         }`}
                       >
-                        Database (500 MB)
+                        Database ({formatBytes(mem.dbQuotaBytes)})
                       </button>
                       <button
                         type="button"
@@ -1701,7 +1902,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                           !isDbTab ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                         }`}
                       >
-                        Storage (1 GB)
+                        Total Hosting ({formatBytes(mem.storageQuotaBytes)})
                       </button>
                     </div>
                   </div>
@@ -1736,7 +1937,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                           {pctUsed < 0.01 && usedBytes > 0 ? '<0.01%' : `${pctUsed}%`}
                         </span>
                         <span className="text-[10px] font-semibold text-slate-400 mt-1">
-                          {isDbTab ? 'DB Terpakai' : 'Bucket Terpakai'}
+                          {isDbTab ? 'DB MySQL' : 'Hosting Terpakai'}
                         </span>
                       </div>
                     </div>
@@ -1769,7 +1970,7 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                       </div>
 
                       <div className="flex items-center justify-between px-1 text-[11px] text-slate-500">
-                        <span>{isDbTab ? 'Referensi Kuota DB' : `Total Berkas Bucket (${mem.storageFileCount})`}</span>
+                        <span>{isDbTab ? 'Kuota Disk Hosting' : `File Web & Esai (${mem.storageFileCount} berkas)`}</span>
                         <span className="font-mono font-semibold text-slate-700">{formatBytes(quotaBytes)}</span>
                       </div>
                     </div>
@@ -1891,6 +2092,58 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
             </div>
           </div>
 
+          {isPreviewNodeEnvironment && (
+            <div className="bg-white rounded-xl shadow-sm border border-emerald-200/80 p-6 space-y-4">
+              <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+                <Package className="w-5 h-5 text-emerald-600 shrink-0" />
+                <div>
+                  <h3 className="text-base font-bold text-slate-800 font-display">
+                    Unduh File Upload Hosting (public_html)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Paket build produksi siap ekstrak ke folder <span className="font-mono font-semibold">public_html</span> di Virtualmin / cPanel
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  id="btn-download-hosting-update"
+                  type="button"
+                  disabled={downloadingZip !== null}
+                  onClick={() => handleDownloadHostingZip('update')}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold shadow-xs transition cursor-pointer"
+                >
+                  {downloadingZip === 'update' ? (
+                    <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Download className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>Unduh Update Aman (Tanpa timpa config.php)</span>
+                </button>
+
+                <button
+                  id="btn-download-hosting-full"
+                  type="button"
+                  disabled={downloadingZip !== null}
+                  onClick={() => handleDownloadHostingZip('full')}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 disabled:opacity-60 text-slate-800 text-xs font-bold transition cursor-pointer"
+                >
+                  {downloadingZip === 'full' ? (
+                    <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Download className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>Unduh Paket Lengkap Instalasi Baru</span>
+                </button>
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Untuk hosting yang sudah berjalan, gunakan tombol hijau (<strong>Update Aman</strong>): hapus folder <span className="font-mono">assets/</span> lama di <span className="font-mono">public_html</span>, lalu upload &amp; ekstrak <span className="font-mono">cbt-update-hosting.zip</span> agar <span className="font-mono">api/config.php</span> tidak tertimpa.
+              </p>
+            </div>
+          )}
+
           {/* Blogger & Google Sites Integration Helper Card */}
           <div className="bg-white rounded-xl shadow-sm border border-slate-100 p-6 space-y-4">
             <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
@@ -1942,13 +2195,13 @@ export const AdminPengaturan: React.FC<AdminPengaturanProps> = ({ onShowNotifica
                   embedMode === 'iframe' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-800'
                 }`}
               >
-                Iframe Penuh (Cloud Run Sendiri)
+                Iframe Penuh (Hosting Sendiri)
               </button>
             </div>
 
             {isAiStudioProxyUrl && embedMode === 'iframe' && (
               <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-[11px] text-amber-900 leading-relaxed">
-                <strong>Catatan Penting Iframe:</strong> URL <code className="font-mono">ais-pre-...run.app</code> terkadang dibatasi header iframe oleh browser pada blog pihak ketiga. Untuk Blogger HP &amp; Desktop tanpa kendala, gunakan tab <strong>Kartu Portal Blogger/Sites</strong>, atau deploy aplikasi ke <strong>Google Cloud Run sendiri</strong> lalu tempel URL-nya pada kolom di atas.
+                <strong>Catatan Penting Iframe:</strong> URL preview sementara terkadang dibatasi header iframe oleh browser pada blog pihak ketiga. Untuk Blogger HP &amp; Desktop tanpa kendala, gunakan tab <strong>Kartu Portal Blogger/Sites</strong>, atau gunakan domain hosting Anda sendiri pada kolom URL di atas.
               </div>
             )}
 

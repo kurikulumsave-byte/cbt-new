@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
 import {
   LogOut,
   User,
@@ -33,28 +32,90 @@ import {
   EyeOff,
   Sparkles,
   Menu,
-  KeyRound,
   X
 } from 'lucide-react';
 
 // Type definitions
 import { Siswa, MataPelajaran, Soal, Pengaturan } from './types';
 import { apiFetch, setMemoryAuthToken } from './utils/api';
+import { fetchMasterTingkat, subscribeTingkatUpdates } from './utils/tingkat';
 import { realtimeClient } from './utils/realtime';
 
-// Modular Sub-components
+// Lightweight core notification UI (needed on login screen)
 import { NotificationContainer, NotificationMsg, NotificationType } from './components/Notification';
-import { DashboardAnalytics } from './components/DashboardAnalytics';
-import { AdminSiswa } from './components/AdminSiswa';
-import { AdminMapel } from './components/AdminMapel';
-import { AdminInputSoal } from './components/AdminInputSoal';
-import { AdminAiSoal } from './components/AdminAiSoal';
-import { AdminBankSoal } from './components/AdminBankSoal';
-import { AdminHasilUjian } from './components/AdminHasilUjian';
-import { AdminSusulan } from './components/AdminSusulan';
-import { AdminPengaturan } from './components/AdminPengaturan';
-import { StudentCBT, ExamFinishReason } from './components/StudentCBT';
-import { DeveloperPortal } from './components/DeveloperPortal';
+import type { ExamFinishReason } from './components/StudentCBT';
+
+// Lazy-loaded heavy modules (kept out of the initial login bundle for fast Exambro boot)
+const DashboardAnalytics = lazy(() =>
+  import('./components/DashboardAnalytics').then((m) => ({ default: m.DashboardAnalytics }))
+);
+const AdminSiswa = lazy(() => import('./components/AdminSiswa').then((m) => ({ default: m.AdminSiswa })));
+const AdminTingkat = lazy(() => import('./components/AdminTingkat').then((m) => ({ default: m.AdminTingkat })));
+const AdminMapel = lazy(() => import('./components/AdminMapel').then((m) => ({ default: m.AdminMapel })));
+const AdminInputSoal = lazy(() => import('./components/AdminInputSoal').then((m) => ({ default: m.AdminInputSoal })));
+const AdminAiSoal = lazy(() => import('./components/AdminAiSoal').then((m) => ({ default: m.AdminAiSoal })));
+const AdminBankSoal = lazy(() => import('./components/AdminBankSoal').then((m) => ({ default: m.AdminBankSoal })));
+const AdminHasilUjian = lazy(() => import('./components/AdminHasilUjian').then((m) => ({ default: m.AdminHasilUjian })));
+const AdminSusulan = lazy(() => import('./components/AdminSusulan').then((m) => ({ default: m.AdminSusulan })));
+const AdminPengaturan = lazy(() =>
+  import('./components/AdminPengaturan').then((m) => ({ default: m.AdminPengaturan }))
+);
+const StudentCBT = lazy(() => import('./components/StudentCBT').then((m) => ({ default: m.StudentCBT })));
+
+const PUBLIC_BRANDING_CACHE_KEY = 'cbt_public_branding_v1';
+const SESSION_HINT_KEY = 'cbt_session_hint_v1';
+
+function readSessionHint(): 'yes' | 'no' | 'unknown' {
+  try {
+    return localStorage.getItem(SESSION_HINT_KEY) === '1' ? 'yes' : 'no';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function writeSessionHint(active: boolean) {
+  try {
+    if (active) {
+      localStorage.setItem(SESSION_HINT_KEY, '1');
+    } else {
+      localStorage.removeItem(SESSION_HINT_KEY);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+const DEFAULT_BRANDING: Pengaturan = {
+  namaSekolah: 'SMK NEGERI INDONESIA',
+  judulKegiatan: 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT',
+  logoSekolah: '',
+  antiKecuranganAktif: true,
+  layarPenuhAktif: true,
+  tampilNilai: false,
+  autoSubmitExit: false
+};
+
+function readCachedPublicBranding(): Pengaturan {
+  try {
+    const raw = localStorage.getItem(PUBLIC_BRANDING_CACHE_KEY);
+    if (!raw) return DEFAULT_BRANDING;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.namaSekolah === 'string') {
+      return { ...DEFAULT_BRANDING, ...parsed };
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return DEFAULT_BRANDING;
+}
+
+function writeCachedPublicBranding(cfg: Pengaturan) {
+  try {
+    localStorage.setItem(PUBLIC_BRANDING_CACHE_KEY, JSON.stringify(cfg));
+  } catch {
+    // Ignore storage quota / restriction
+  }
+}
 
 function clearStudentLocalCaches(nis?: string) {
   try {
@@ -123,8 +184,8 @@ interface LoginQueueState {
 }
 
 export default function App() {
-  // In-memory auth session state (restored via HttpOnly cookie on /api/auth/me)
-  const [authReady, setAuthReady] = useState(false);
+  // In-memory auth session state (restored via HttpOnly cookie on /api/auth/me when session hint exists)
+  const [authReady, setAuthReady] = useState(() => readSessionHint() !== 'yes');
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<any | null>(null);
   const [currentView, setCurrentView] = useState<string>(() => {
@@ -136,6 +197,7 @@ export default function App() {
     }
   });
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [pendingFilterTingkat, setPendingFilterTingkat] = useState<{ view: string; tingkat: string } | null>(null);
 
   // Active student exam states (in-memory only; server persists progress)
   const [activeExamSubject, setActiveExamSubject] = useState<MataPelajaran | null>(null);
@@ -152,16 +214,9 @@ export default function App() {
   const [pendingSyncNowLoading, setPendingSyncNowLoading] = useState(false);
   const pendingFlushInFlightRef = useRef(false);
 
-  // Global branding state
-  const [branding, setBranding] = useState<Pengaturan>({
-    namaSekolah: 'SMK NEGERI INDONESIA',
-    judulKegiatan: 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT',
-    logoSekolah: '',
-    antiKecuranganAktif: true,
-    layarPenuhAktif: true,
-    tampilNilai: false,
-    autoSubmitExit: false
-  });
+  // Global branding state (initialized from localStorage for instant Exambro first paint)
+  const [branding, setBranding] = useState<Pengaturan>(() => readCachedPublicBranding());
+  const skipInitialBrandingFetchRef = useRef(true);
 
   // Dashboard metrics & mapel list for Analytics filter
   const [dashboardStats, setDashboardStats] = useState({
@@ -185,17 +240,10 @@ export default function App() {
   const [retryPassToken, setRetryPassToken] = useState<string | null>(null);
   const autoAttemptedQueueTokenRef = useRef<string | null>(null);
 
-  // Hidden Developer Console States (7 clicks on "dev." -> PIN verification)
-  const [devClickCount, setDevClickCount] = useState(0);
-  const [showDevPinModal, setShowDevPinModal] = useState(false);
-  const [devPinInput, setDevPinInput] = useState('');
-  const [devPinError, setDevPinError] = useState('');
-  const [devPinLoading, setDevPinLoading] = useState(false);
-  const [devToken, setDevToken] = useState<string | null>(null);
-
   // Student portal data & clock
   const [studentSessionData, setStudentSessionData] = useState<any>(null);
   const [studentPortalLoading, setStudentPortalLoading] = useState(false);
+  const [startingExamMapelId, setStartingExamMapelId] = useState<string | null>(null);
   const [liveWibClock, setLiveWibClock] = useState('');
   const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
@@ -270,65 +318,98 @@ export default function App() {
     }
   }, []);
 
-  // Restore HttpOnly cookie session & public school branding on boot
+  // Restore HttpOnly cookie session & public school branding on boot (instant login render on fresh Exambro)
   useEffect(() => {
-    const bootstrap = async () => {
-      try {
-        const [resPublic, resMe] = await Promise.all([
-          apiFetch('/api/public/settings'),
-          apiFetch('/api/auth/me')
-        ]);
-        if (resPublic.ok) {
-          const bData = await resPublic.json();
-          setBranding(bData);
-        }
-        if (resMe.ok) {
-          const meData = await resMe.json();
-          if (meData.authenticated && meData.token && meData.user) {
-            setMemoryAuthToken(meData.token);
-            setToken(meData.token);
-            setUser(meData.user);
+    let active = true;
+    const hint = readSessionHint();
+    if (hint !== 'no') {
+      const bootstrap = async () => {
+        try {
+          const resMe = await apiFetch('/api/auth/me', { timeoutMs: 4500, retries: 0 });
+          if (active && resMe.ok) {
+            const meData = await resMe.json().catch(() => null);
+            if (meData && meData.authenticated && meData.token && meData.user) {
+              setMemoryAuthToken(meData.token);
+              setToken(meData.token);
+              setUser(meData.user);
+              writeSessionHint(true);
+            } else {
+              writeSessionHint(false);
+            }
+          } else if (active && resMe.status === 401) {
+            writeSessionHint(false);
           }
+        } catch {
+          // Ignore network failure during initial boot
+        } finally {
+          if (active) setAuthReady(true);
         }
-      } catch {
-        // Ignore network failure during initial boot
-      } finally {
-        setAuthReady(true);
-      }
+      };
+      bootstrap();
+    }
+
+    // Load latest public branding in background without blocking the login screen
+    apiFetch('/api/public/settings', { timeoutMs: 6000, retries: 0 })
+      .then((resPublic) => (resPublic.ok ? resPublic.json().catch(() => null) : null))
+      .then((bData) => {
+        if (active && bData && typeof bData === 'object' && !Array.isArray(bData) && typeof bData.namaSekolah === 'string') {
+          setBranding(bData);
+          writeCachedPublicBranding(bData);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
     };
-    bootstrap();
   }, []);
 
   // Maintain WebSocket Real-Time Connection while authenticated
   useEffect(() => {
     if (token) {
       realtimeClient.connect(token);
+      if (user?.role === 'siswa') {
+        import('./components/StudentCBT').catch(() => {});
+      }
     } else {
       realtimeClient.disconnect();
     }
     return () => {
       if (!token) realtimeClient.disconnect();
     };
-  }, [token]);
+  }, [token, user?.role]);
 
-  const fetchBrandingAndDashboard = async () => {
+  const fetchBrandingAndDashboard = async (forceBranding = true) => {
     try {
-      const resBranding = await apiFetch('/api/public/settings');
-      if (resBranding.ok) {
-        const data = await resBranding.json();
-        setBranding(data);
+      if (forceBranding) {
+        const resBranding = await apiFetch('/api/public/settings', { timeoutMs: 8000, retries: 1 });
+        if (resBranding.ok) {
+          const data = await resBranding.json().catch(() => null);
+          if (data && typeof data === 'object' && !Array.isArray(data) && typeof data.namaSekolah === 'string') {
+            setBranding(data);
+            writeCachedPublicBranding(data);
+          }
+        }
       }
 
       if (user && (user.role === 'admin' || user.role === 'guru') && token) {
-        const [resSiswa, resMapel] = await Promise.all([
+        const [resSiswa, resMapel, masterTingkat] = await Promise.all([
           apiFetch('/api/admin/siswa'),
-          apiFetch('/api/admin/mapel')
+          apiFetch('/api/admin/mapel'),
+          fetchMasterTingkat(true)
         ]);
-        const dataSiswa: Siswa[] = resSiswa.ok ? await resSiswa.json() : [];
-        const dataMapel: MataPelajaran[] = resMapel.ok ? await resMapel.json() : [];
+        const rawSiswa = resSiswa.ok ? await resSiswa.json().catch(() => []) : [];
+        const rawMapel = resMapel.ok ? await resMapel.json().catch(() => []) : [];
+        const dataSiswa: Siswa[] = Array.isArray(rawSiswa) ? rawSiswa : [];
+        const dataMapel: MataPelajaran[] = Array.isArray(rawMapel) ? rawMapel : [];
 
         const uniqueClasses = Array.from(new Set(dataSiswa.map((s) => s.kelas))).length;
-        const uniqueLevels = Array.from(new Set(dataSiswa.map((s) => s.tingkat))).length || 3;
+        const levelSet = new Set<string>([
+          ...masterTingkat.map((t) => t.id_tingkat),
+          ...dataSiswa.map((s) => s.tingkat).filter(Boolean),
+          ...dataMapel.map((m) => m.tingkat).filter(Boolean)
+        ]);
+        const uniqueLevels = levelSet.size || masterTingkat.length || 3;
 
         setAdminMapelList(dataMapel);
         setDashboardStats({
@@ -345,10 +426,26 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (authReady) {
-      fetchBrandingAndDashboard();
+    if (!authReady) return;
+    if (skipInitialBrandingFetchRef.current) {
+      skipInitialBrandingFetchRef.current = false;
+      if (user && (user.role === 'admin' || user.role === 'guru') && token) {
+        fetchBrandingAndDashboard(false);
+      }
+      return;
     }
+    fetchBrandingAndDashboard(true);
   }, [authReady, user, token]);
+
+  useEffect(() => {
+    if (!(user && (user.role === 'admin' || user.role === 'guru') && token)) return;
+    return subscribeTingkatUpdates((list) => {
+      setDashboardStats((prev) => ({
+        ...prev,
+        jumlahTingkat: Math.max(list.length, 1)
+      }));
+    });
+  }, [user, token]);
 
   useEffect(() => {
     if (user?.role === 'guru' && !['dashboard', 'mapel', 'susulan', 'hasil_ujian'].includes(currentView)) {
@@ -619,6 +716,7 @@ export default function App() {
       if (res.ok && data.success) {
         clearLoginQueue();
         setRetryPassToken(null);
+        writeSessionHint(true);
         setMemoryAuthToken(data.token);
         setToken(data.token);
         setUser(data.user);
@@ -744,6 +842,7 @@ export default function App() {
     }
     realtimeClient.disconnect();
     clearLoginQueue();
+    writeSessionHint(false);
     setRetryPassToken(null);
     setPendingSubmitMapelId(null);
     setMemoryAuthToken(null);
@@ -783,7 +882,22 @@ export default function App() {
       cancelText: 'Batal',
       onConfirm: async () => {
         setConfirmModal(null);
+        setStartingExamMapelId(mapel.id);
         try {
+          const antreanDetik = branding.sesiModeAktif ? Number(branding.antreanMuatDanKirimDetik ?? 10) : 0;
+          if (!isResuming && antreanDetik > 0) {
+            const capMs = Math.min(8000, Math.max(1500, antreanDetik * 1000));
+            const digits = String(user?.NIS || '').replace(/\D/g, '');
+            const lastDigit = digits ? parseInt(digits[digits.length - 1], 10) : 0;
+            const half = Math.floor(capMs / 2);
+            const loadDelayMs =
+              lastDigit % 2 === 0
+                ? 150 + Math.floor(Math.random() * half)
+                : half + Math.floor(Math.random() * Math.max(250, capMs - half));
+            showNotification('info', 'Menyiapkan antrean muat soal sesuai sesi Anda...');
+            await new Promise((r) => setTimeout(r, loadDelayMs));
+          }
+
           const res = await apiFetch('/api/student/start-exam', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -813,6 +927,8 @@ export default function App() {
           }
         } catch {
           showNotification('error', 'Gangguan jaringan saat memuat paket soal.');
+        } finally {
+          setStartingExamMapelId(null);
         }
       }
     });
@@ -843,11 +959,7 @@ export default function App() {
     if (!confirmModal) return null;
     return (
       <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 z-[9999]">
-        <motion.div
-          initial={{ scale: 0.95, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-100 overflow-hidden text-left"
-        >
+        <div className="cbt-fade-in bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-100 overflow-hidden text-left">
           <div className="p-6 space-y-3">
             <h3 className="text-sm font-black text-slate-900 font-display">{confirmModal.title}</h3>
             <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line font-semibold">{confirmModal.message}</p>
@@ -870,7 +982,7 @@ export default function App() {
               {confirmModal.confirmText}
             </button>
           </div>
-        </motion.div>
+        </div>
       </div>
     );
   };
@@ -962,7 +1074,7 @@ export default function App() {
                   {isGuru ? 'Pantau Daftar Susulan & Unduh Rekap Nilai Siswa' : 'Kelola Jadwal Otomatis, Bank Soal Multi-Sheet & Peserta Susulan'}
                 </h3>
                 <p className="text-xs text-slate-400 max-w-xl leading-relaxed">
-                  Terhubung real-time dengan database Supabase dengan enkripsi transmisi end-to-end.
+                  Terhubung langsung dengan server database ujian dan perlindungan keamanan transmisi.
                 </p>
               </div>
 
@@ -993,20 +1105,50 @@ export default function App() {
           </div>
         );
       case 'siswa':
-        return <AdminSiswa onShowNotification={showNotification} />;
+        return (
+          <AdminSiswa
+            onShowNotification={showNotification}
+            initialFilterTingkat={pendingFilterTingkat?.view === 'siswa' ? pendingFilterTingkat.tingkat : undefined}
+          />
+        );
+      case 'tingkat':
+        return (
+          <AdminTingkat
+            onShowNotification={showNotification}
+            userRole={staffRole}
+            onNavigateWithFilter={(view, tingkat) => {
+              setPendingFilterTingkat({ view, tingkat });
+              setCurrentView(view);
+            }}
+          />
+        );
       case 'mapel':
-        return <AdminMapel onShowNotification={showNotification} userRole={staffRole} />;
+        return (
+          <AdminMapel
+            onShowNotification={showNotification}
+            userRole={staffRole}
+            initialFilterTingkat={pendingFilterTingkat?.view === 'mapel' ? pendingFilterTingkat.tingkat : undefined}
+          />
+        );
       case 'input_soal':
         return <AdminInputSoal onShowNotification={showNotification} />;
       case 'ai_soal':
         return (
           <AdminAiSoal
             onShowNotification={showNotification}
-            onNavigateToBankSoal={() => setCurrentView('bank_soal')}
+            onNavigateToBankSoal={() => {
+              setPendingFilterTingkat(null);
+              setCurrentView('bank_soal');
+            }}
           />
         );
       case 'bank_soal':
-        return <AdminBankSoal onShowNotification={showNotification} />;
+        return (
+          <AdminBankSoal
+            onShowNotification={showNotification}
+            initialFilterTingkat={pendingFilterTingkat?.view === 'bank_soal' ? pendingFilterTingkat.tingkat : undefined}
+          />
+        );
       case 'susulan':
         return <AdminSusulan onShowNotification={showNotification} userRole={staffRole} />;
       case 'hasil_ujian':
@@ -1018,25 +1160,14 @@ export default function App() {
     }
   };
 
-  const renderStudentView = () => {
-    if (activeExamSubject && activeQuestions && activeQuestions.length > 0) {
-      return (
-        <StudentCBT
-          siswa={user}
-          mapel={activeExamSubject}
-          initialQuestions={activeQuestions}
-          initialSession={activeExamSession || undefined}
-          onFinishExam={handleFinishExamCallback}
-          onShowNotification={showNotification}
-          logoSekolah={branding.logoSekolah}
-          namaSekolah={branding.namaSekolah}
-          antiKecuranganAktif={branding.antiKecuranganAktif}
-          layarPenuhAktif={branding.layarPenuhAktif}
-          autoSubmitExit={branding.autoSubmitExit}
-        />
-      );
-    }
+  const lazyFallback = (
+    <div className="py-12 flex items-center justify-center gap-2.5 text-slate-500 text-xs font-semibold">
+      <RefreshCw className="w-4 h-4 animate-spin text-blue-600" />
+      <span>Memuat modul...</span>
+    </div>
+  );
 
+  const renderStudentView = () => {
     const latestResult =
       studentSessionData?.results && studentSessionData.results.length > 0
         ? studentSessionData.results[0]
@@ -1105,11 +1236,9 @@ export default function App() {
     return (
       <div className="max-w-5xl mx-auto space-y-6">
         {endBanner && (
-          <motion.div
+          <div
             id="student-exam-status-banner"
-            initial={{ opacity: 0, y: -12 }}
-            animate={{ opacity: 1, y: 0 }}
-            className={`p-5 rounded-2xl border flex items-start gap-4 shadow-sm ${
+            className={`cbt-fade-in p-5 rounded-2xl border flex items-start gap-4 shadow-sm ${
               endBanner.isError
                 ? 'bg-red-50 border-red-200 text-red-900'
                 : endBanner.isPendingSync
@@ -1162,7 +1291,7 @@ export default function App() {
                 Tutup
               </button>
             )}
-          </motion.div>
+          </div>
         )}
 
         {/* Modern Student Identity Header Card */}
@@ -1218,13 +1347,21 @@ export default function App() {
 
         {/* Policy Notice Strip */}
         <div className="bg-white rounded-xl border border-slate-200 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
             <span>
               {branding.autoSubmitExit
                 ? 'Kebijakan Ujian: Keluar tab atau meminimalkan jendela browser akan mengirimkan jawaban secara otomatis dan tetap memberi nilai.'
                 : 'Kebijakan Ujian: Tetap berada di layar ujian hingga menekan tombol selesai.'}
             </span>
+            {studentSessionData?.sessionInfo?.sesiModeAktif && (
+              <span className="inline-flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 text-indigo-800 font-bold px-2.5 py-0.5 rounded-md">
+                <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                <span>
+                  Terdaftar: Sesi {studentSessionData.sessionInfo.sessionNumber} ({studentSessionData.sessionInfo.windowLabel})
+                </span>
+              </span>
+            )}
           </div>
           <span className="font-mono text-[11px] text-slate-500 shrink-0 tabular-nums">{liveWibClock}</span>
         </div>
@@ -1376,11 +1513,21 @@ export default function App() {
                       ) : (
                         <button
                           id={`student-btn-start-${mapel.id}`}
+                          disabled={startingExamMapelId === mapel.id}
                           onClick={() => handleStartExam(mapel, isResuming)}
-                          className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs py-2.5 rounded-xl shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+                          className="w-full bg-blue-600 hover:bg-blue-700 disabled:opacity-70 text-white font-bold text-xs py-2.5 rounded-xl shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <span>{isResuming ? 'Lanjutkan Mengerjakan' : 'Mulai Kerjakan Soal'}</span>
-                          <ArrowRight className="w-4 h-4" />
+                          {startingExamMapelId === mapel.id ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 animate-spin" />
+                              <span>Menyiapkan Soal...</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>{isResuming ? 'Lanjutkan Mengerjakan' : 'Mulai Kerjakan Soal'}</span>
+                              <ArrowRight className="w-4 h-4" />
+                            </>
+                          )}
                         </button>
                       )}
                     </div>
@@ -1405,72 +1552,13 @@ export default function App() {
     );
   }
 
-  const handleDevTriggerClick = () => {
-    const next = devClickCount + 1;
-    if (next >= 7) {
-      setDevClickCount(0);
-      setDevPinInput('');
-      setDevPinError('');
-      setShowDevPinModal(true);
-    } else {
-      setDevClickCount(next);
-    }
-  };
-
-  const handleVerifyDevPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!devPinInput.trim()) return;
-    setDevPinLoading(true);
-    setDevPinError('');
-    try {
-      const res = await apiFetch('/api/dev/verify-pin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: devPinInput.trim(), scope: 'dev' })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success || !data.devToken) {
-        setDevPinError(data.error || 'PIN salah!');
-        return;
-      }
-      setShowDevPinModal(false);
-      setDevPinInput('');
-      setDevToken(data.devToken);
-      showNotification('success', 'Akses Developer dibuka.');
-    } catch {
-      setDevPinError('Gagal terhubung ke server untuk memverifikasi PIN.');
-    } finally {
-      setDevPinLoading(false);
-    }
-  };
-
-  // --- DEVELOPER PAGE (FROM LOGIN HIDDEN TRIGGER) ---
-  if (!token && devToken) {
-    return (
-      <>
-        <NotificationContainer notifications={notifications} onClose={removeNotification} />
-        <DeveloperPortal
-          devToken={devToken}
-          onClose={() => setDevToken(null)}
-          onShowNotification={showNotification}
-          onDatabaseConfigured={fetchBrandingAndDashboard}
-        />
-      </>
-    );
-  }
-
   // --- LOGIN SCREEN ---
   if (!token) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-12 px-4 sm:px-6 lg:px-8 relative">
         <NotificationContainer notifications={notifications} onClose={removeNotification} />
 
-        <motion.div
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-          className="sm:mx-auto sm:w-full sm:max-w-md"
-        >
+        <div className="cbt-fade-in sm:mx-auto sm:w-full sm:max-w-md">
           <div className="flex flex-col items-center">
             {branding.logoSekolah ? (
               <img src={branding.logoSekolah} alt="Logo" className="h-20 w-20 object-contain bg-white rounded-2xl border border-slate-200 shadow-xs p-1.5 mb-4" />
@@ -1670,94 +1758,11 @@ export default function App() {
           </div>
 
           <footer className="mt-6 text-center flex flex-col items-center gap-1">
-            <button
-              id="btn-dev-trigger"
-              type="button"
-              onClick={handleDevTriggerClick}
-              className="text-[10px] font-semibold tracking-wide text-slate-300 hover:text-slate-500 transition-colors duration-150 cursor-pointer px-1.5 py-0.5 rounded"
-            >
-              dev.
-            </button>
             <span className="text-[11px] font-semibold tracking-wide text-slate-400">
               create by mahika tech
             </span>
           </footer>
-        </motion.div>
-
-        {showDevPinModal && (
-          <div
-            className="fixed inset-0 z-[9995] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="dev-pin-modal-title"
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.97, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-              className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm overflow-hidden"
-            >
-              <div className="flex items-center justify-between px-5 py-4 bg-slate-900 text-white">
-                <div className="flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-blue-400" />
-                  <h3 id="dev-pin-modal-title" className="text-sm font-bold font-display">
-                    Akses Halaman Developer
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => !devPinLoading && setShowDevPinModal(false)}
-                  className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-                  aria-label="Tutup"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <form onSubmit={handleVerifyDevPin} className="p-5 space-y-4">
-                <div>
-                  <label htmlFor="input-dev-pin" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Masukkan PIN Developer
-                  </label>
-                  <input
-                    id="input-dev-pin"
-                    type="password"
-                    inputMode="numeric"
-                    autoFocus
-                    required
-                    placeholder="••••••"
-                    value={devPinInput}
-                    onChange={(e) => setDevPinInput(e.target.value)}
-                    disabled={devPinLoading}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-blue-600 text-center text-base font-mono tracking-[0.3em]"
-                  />
-                </div>
-                {devPinError && (
-                  <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700">
-                    {devPinError}
-                  </div>
-                )}
-                <div className="flex justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={devPinLoading}
-                    onClick={() => setShowDevPinModal(false)}
-                    className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    id="btn-submit-dev-pin"
-                    type="submit"
-                    disabled={devPinLoading}
-                    className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
-                  >
-                    {devPinLoading ? 'Memverifikasi...' : 'Masuk Developer'}
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
+        </div>
 
         {renderConfirmModal()}
       </div>
@@ -1770,6 +1775,7 @@ export default function App() {
     const allSidebarItems = [
       { id: 'dashboard', label: 'Dashboard', icon: <Home className="w-4 h-4" /> },
       { id: 'siswa', label: 'Master Siswa', icon: <Users className="w-4 h-4" /> },
+      { id: 'tingkat', label: 'Master Tingkat', icon: <Layers className="w-4 h-4" /> },
       { id: 'mapel', label: 'Mata Pelajaran', icon: <BookOpen className="w-4 h-4" /> },
       { id: 'input_soal', label: 'Input Soal Baru', icon: <Plus className="w-4 h-4" /> },
       { id: 'ai_soal', label: 'AI Pembuat Soal', icon: <Sparkles className="w-4 h-4" /> },
@@ -1812,7 +1818,10 @@ export default function App() {
                 <button
                   id={`sidebar-item-${item.id}`}
                   key={item.id}
-                  onClick={() => setCurrentView(item.id)}
+                  onClick={() => {
+                    setPendingFilterTingkat(null);
+                    setCurrentView(item.id);
+                  }}
                   title={item.label}
                   className={`relative flex items-center justify-center md:justify-start gap-3 w-full px-2 md:px-3 py-2.5 rounded-xl text-xs font-semibold tracking-wide transition-all duration-150 cursor-pointer ${
                     isActive
@@ -1821,11 +1830,7 @@ export default function App() {
                   }`}
                 >
                   {isActive && (
-                    <motion.span
-                      layoutId="admin-sidebar-active-bg"
-                      transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                      className="absolute inset-0 bg-blue-600 rounded-xl shadow-[0_2px_10px_-2px_rgba(37,99,235,0.5)]"
-                    />
+                    <span className="absolute inset-0 bg-blue-600 rounded-xl shadow-[0_2px_10px_-2px_rgba(37,99,235,0.5)] transition-all duration-150" />
                   )}
                   <span className="shrink-0 relative z-10">{item.icon}</span>
                   <span className="hidden md:inline truncate relative z-10">{item.label}</span>
@@ -1888,17 +1893,11 @@ export default function App() {
 
           <main className="flex-1 overflow-y-auto relative z-10">
             <div className="p-4 md:p-8 max-w-7xl w-full mx-auto">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={currentView}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                >
+              <div key={currentView} className="cbt-fade-in">
+                <Suspense fallback={lazyFallback}>
                   {renderAdminView()}
-                </motion.div>
-              </AnimatePresence>
+                </Suspense>
+              </div>
             </div>
             <footer className="px-4 md:px-8 pb-6 pt-2 max-w-7xl w-full mx-auto text-center">
               <span className="text-[11px] font-semibold tracking-wide text-slate-400">
@@ -1907,6 +1906,39 @@ export default function App() {
             </footer>
           </main>
         </div>
+        {renderConfirmModal()}
+      </div>
+    );
+  }
+
+  // --- SISWA ACTIVE EXAM VIEW (FULLSCREEN, NO TRANSFORM CONTAINING-BLOCK WRAPPER) ---
+  if (activeExamSubject && activeQuestions && activeQuestions.length > 0) {
+    return (
+      <div className="min-h-screen bg-slate-100 relative">
+        <NotificationContainer notifications={notifications} onClose={removeNotification} />
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-slate-100 flex items-center justify-center gap-3 text-slate-600 text-sm font-semibold">
+              <RefreshCw className="w-5 h-5 animate-spin text-blue-600" />
+              <span>Menyiapkan Lembar Soal Ujian...</span>
+            </div>
+          }
+        >
+          <StudentCBT
+            siswa={user}
+            mapel={activeExamSubject}
+            initialQuestions={activeQuestions}
+            initialSession={activeExamSession || undefined}
+            onFinishExam={handleFinishExamCallback}
+            onShowNotification={showNotification}
+            logoSekolah={branding.logoSekolah}
+            namaSekolah={branding.namaSekolah}
+            antiKecuranganAktif={branding.antiKecuranganAktif}
+            layarPenuhAktif={branding.layarPenuhAktif}
+            autoSubmitExit={branding.autoSubmitExit}
+            submitSpreadMaxSec={branding.sesiModeAktif ? (branding.antreanMuatDanKirimDetik ?? 10) : 0}
+          />
+        </Suspense>
         {renderConfirmModal()}
       </div>
     );
@@ -1946,17 +1978,9 @@ export default function App() {
       </header>
 
       <main className="flex-1 p-4 sm:p-8 overflow-y-auto relative z-10">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={activeExamSubject ? 'exam' : 'portal'}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-          >
-            {renderStudentView()}
-          </motion.div>
-        </AnimatePresence>
+        <div key="portal" className="cbt-fade-in">
+          {renderStudentView()}
+        </div>
       </main>
       <footer className="py-4 px-4 text-center border-t border-slate-200/70 bg-white/60 shrink-0">
         <span className="text-[11px] font-semibold tracking-wide text-slate-400">

@@ -1,6 +1,7 @@
 -- =========================================================================
--- SKEMA DATABASE MYSQL / MARIADB (INFINITYFREE EDITION)
--- Import file ini di phpMyAdmin InfinityFree (menu SQL / Import)
+-- SKEMA DATABASE MYSQL / MARIADB (CBT PRO 2026 - HOSTING PHP)
+-- Otomatis dibuat saat buka setup.php atau akses pertama kali,
+-- atau bisa diimpor manual di Virtualmin (Edit Databases) / phpMyAdmin.
 -- =========================================================================
 
 SET NAMES utf8mb4;

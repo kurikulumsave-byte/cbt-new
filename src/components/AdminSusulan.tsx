@@ -5,9 +5,10 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { MataPelajaran, Pengaturan, SusulanCellStat, SusulanCompletedItem, SusulanItem } from '../types';
+import { MataPelajaran, Pengaturan, SusulanCellStat, SusulanCompletedItem, SusulanItem, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -137,6 +138,7 @@ export const AdminSusulan: React.FC<AdminSusulanProps> = ({ onShowNotification, 
   const [completedItems, setCompletedItems] = useState<SusulanCompletedItem[]>([]);
   const [cellStats, setCellStats] = useState<SusulanCellStat[]>([]);
   const [mapelList, setMapelList] = useState<MataPelajaran[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [branding, setBranding] = useState<Pengaturan | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -195,25 +197,30 @@ export const AdminSusulan: React.FC<AdminSusulanProps> = ({ onShowNotification, 
 
   useEffect(() => {
     fetchData();
+    fetchMasterTingkat().then(setTingkatList);
+    const unsubTingkat = subscribeTingkatUpdates(setTingkatList);
     const unsub = realtimeClient.subscribeDebounced(
       (ev) => ev.type === 'db:hasil' || ev.type === 'db:sesi' || ev.type === 'db:siswa' || ev.type === 'db:mapel',
       () => fetchData(),
       6000
     );
-    return () => unsub();
+    return () => {
+      unsub();
+      unsubTingkat();
+    };
   }, []);
 
   // Available Tingkat options
   const uniqueTingkats = useMemo(() => {
-    const set = new Set<string>(['10', '11', '12']);
-    mapelList.forEach((m) => {
-      if (m.tingkat) set.add(String(m.tingkat));
-    });
-    cellStats.forEach((c) => {
-      if (c.tingkat) set.add(String(c.tingkat));
-    });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
-  }, [mapelList, cellStats]);
+    return buildTingkatOptions(
+      tingkatList,
+      [
+        ...mapelList.map((m) => String(m.tingkat || '')),
+        ...cellStats.map((c) => String(c.tingkat || ''))
+      ],
+      false
+    );
+  }, [tingkatList, mapelList, cellStats]);
 
   // Dynamic Kelas options constrained by selected Mapel & Tingkat
   const uniqueClasses = useMemo(() => {
@@ -978,9 +985,9 @@ export const AdminSusulan: React.FC<AdminSusulanProps> = ({ onShowNotification, 
               className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-600 focus:bg-white"
             >
               <option value="Semua">Semua Tingkat</option>
-              {uniqueTingkats.map((t) => (
-                <option key={t} value={t}>
-                  Tingkat {t}
+              {uniqueTingkats.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
                 </option>
               ))}
             </select>

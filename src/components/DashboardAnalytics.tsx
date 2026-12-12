@@ -4,9 +4,10 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { DashboardAnalyticsData, MataPelajaran } from '../types';
+import { DashboardAnalyticsData, MataPelajaran, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import { BarChart3, TrendingUp, Award, AlertTriangle, CheckCircle2, RefreshCw, Filter } from 'lucide-react';
 
 interface DashboardAnalyticsProps {
@@ -23,9 +24,20 @@ const BIN_COLORS: Record<string, { bar: string; hover: string; text: string; bg:
 
 export const DashboardAnalytics: React.FC<DashboardAnalyticsProps> = ({ mapelList }) => {
   const [data, setData] = useState<DashboardAnalyticsData | null>(null);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [loading, setLoading] = useState(false);
   const [filterMapel, setFilterMapel] = useState('Semua');
   const [filterTingkat, setFilterTingkat] = useState('Semua');
+
+  useEffect(() => {
+    fetchMasterTingkat().then(setTingkatList);
+    return subscribeTingkatUpdates(setTingkatList);
+  }, []);
+
+  const tingkatFilterOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, mapelList.map((m) => m.tingkat), false),
+    [tingkatList, mapelList]
+  );
   const [hoveredBinIdx, setHoveredBinIdx] = useState<number | null>(null);
   const [hoveredMapelId, setHoveredMapelId] = useState<string | null>(null);
 
@@ -103,9 +115,9 @@ export const DashboardAnalytics: React.FC<DashboardAnalyticsProps> = ({ mapelLis
               className="bg-transparent text-xs font-semibold text-slate-700 focus:outline-none cursor-pointer"
             >
               <option value="Semua">Semua Tingkat</option>
-              <option value="10">Tingkat 10 (X)</option>
-              <option value="11">Tingkat 11 (XI)</option>
-              <option value="12">Tingkat 12 (XII)</option>
+              {tingkatFilterOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
           </div>
 

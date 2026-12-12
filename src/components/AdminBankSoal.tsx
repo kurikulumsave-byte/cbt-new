@@ -4,9 +4,10 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Soal, MataPelajaran, TipeSoal, OpsiPGKategoriItem, Pengaturan } from '../types';
+import { Soal, MataPelajaran, TipeSoal, OpsiPGKategoriItem, Pengaturan, TingkatKelas } from '../types';
 import { apiFetch } from '../utils/api';
 import { realtimeClient } from '../utils/realtime';
+import { buildTingkatOptions, fetchMasterTingkat, getCachedTingkatList, subscribeTingkatUpdates } from '../utils/tingkat';
 import {
   downloadTemplateSoalExcel,
   exportSoalToTemplateExcel,
@@ -23,18 +24,20 @@ import { motion, AnimatePresence } from 'motion/react';
 
 interface AdminBankSoalProps {
   onShowNotification: (type: 'success' | 'error' | 'info' | 'realtime', text: string) => void;
+  initialFilterTingkat?: string;
 }
 
-export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification }) => {
+export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification, initialFilterTingkat }) => {
   const [soalList, setSoalList] = useState<Soal[]>([]);
   const [mapelList, setMapelList] = useState<MataPelajaran[]>([]);
+  const [tingkatList, setTingkatList] = useState<TingkatKelas[]>(() => getCachedTingkatList());
   const [branding, setBranding] = useState<Pengaturan | null>(null);
   const [loading, setLoading] = useState(false);
   const [exportingWord, setExportingWord] = useState(false);
 
   // Filters
   const [filterMapel, setFilterMapel] = useState('Semua');
-  const [filterTingkat, setFilterTingkat] = useState('Semua');
+  const [filterTingkat, setFilterTingkat] = useState(initialFilterTingkat || 'Semua');
   const [search, setSearch] = useState('');
 
   // Expandable row state
@@ -136,7 +139,15 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
   };
 
   useEffect(() => {
+    if (initialFilterTingkat) {
+      setFilterTingkat(initialFilterTingkat);
+    }
+  }, [initialFilterTingkat]);
+
+  useEffect(() => {
     fetchSoalAndMapel();
+    fetchMasterTingkat().then(setTingkatList);
+    const unsubTingkat = subscribeTingkatUpdates(setTingkatList);
     const unsub = realtimeClient.subscribeDebounced(
       (ev) => ev.type === 'db:soal' || ev.type === 'db:mapel',
       () => {
@@ -148,8 +159,26 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
       },
       1200
     );
-    return () => unsub();
+    return () => {
+      unsub();
+      unsubTingkat();
+    };
   }, []);
+
+  const tingkatFilterOptions = React.useMemo(
+    () =>
+      buildTingkatOptions(
+        tingkatList,
+        [...mapelList.map((m) => m.tingkat), ...soalList.map((s) => s.tingkat)],
+        false
+      ),
+    [tingkatList, mapelList, soalList]
+  );
+
+  const tingkatEditOptions = React.useMemo(
+    () => buildTingkatOptions(tingkatList, editTingkat ? [editTingkat] : [], false),
+    [tingkatList, editTingkat]
+  );
 
   const handleSetShowSoal = (nextVisible: boolean) => {
     setShowSoal(nextVisible);
@@ -214,7 +243,7 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        onShowNotification('success', `${data.insertedCount} butir soal berhasil diimpor ke Supabase!`);
+        onShowNotification('success', `${data.insertedCount} butir soal berhasil diimpor ke bank soal!`);
         setImportPreview(null);
         fetchSoalAndMapel();
       } else {
@@ -706,7 +735,7 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-800 font-display">Bank Soal Ujian</h2>
-          <p className="text-sm text-slate-500">Lihat, impor via templat Excel per tipe soal, urutkan nomor, dan kelola seluruh butir soal di Supabase.</p>
+          <p className="text-sm text-slate-500">Lihat, impor via templat Excel per tipe soal, urutkan nomor, dan kelola seluruh butir soal di database.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-1 shadow-xs">
@@ -841,9 +870,9 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
               className="bg-transparent focus:outline-none text-xs text-slate-600 font-medium cursor-pointer"
             >
               <option value="Semua">Tingkat: Semua</option>
-              <option value="10">Kelas X (10)</option>
-              <option value="11">Kelas XI (11)</option>
-              <option value="12">Kelas XII (12)</option>
+              {tingkatFilterOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
           </div>
         </div>
@@ -894,7 +923,7 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
         {loading && soalList.length === 0 ? (
           <div className="p-12 text-center text-slate-400 flex flex-col items-center justify-center gap-3">
             <RefreshCw className="w-8 h-8 animate-spin text-blue-600" />
-            <p>Memuat bank soal dari Supabase...</p>
+            <p>Memuat bank soal dari database...</p>
           </div>
         ) : !showSoal ? (
           <div className="p-10 text-center flex flex-col items-center justify-center gap-3">
@@ -1234,9 +1263,9 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
                       onChange={(e) => setEditTingkat(e.target.value)}
                       className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2.5 text-sm font-semibold focus:outline-none focus:border-blue-500 cursor-pointer"
                     >
-                      <option value="10">Kelas X (10)</option>
-                      <option value="11">Kelas XI (11)</option>
-                      <option value="12">Kelas XII (12)</option>
+                      {tingkatEditOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
                     </select>
                   </div>
 
@@ -1778,7 +1807,7 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
                   <p className={`text-[11px] ${importPreview.items.length === 0 ? 'text-red-100' : 'text-slate-500'}`}>
                     {importPreview.items.length === 0
                       ? 'Tidak ada soal valid ditemukan. Perbaiki kendala di bawah lalu coba lagi.'
-                      : 'Ringkasan butir soal yang siap disimpan ke Supabase'}
+                      : 'Ringkasan butir soal yang siap disimpan ke database'}
                   </p>
                 </div>
               </div>
@@ -1907,7 +1936,7 @@ export const AdminBankSoal: React.FC<AdminBankSoalProps> = ({ onShowNotification
 
             <div className="p-5 space-y-4">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Anda akan menghapus <strong className="text-slate-900">{selectedIds.length} butir soal</strong> terpilih secara permanen dari Bank Soal Supabase. Tindakan ini tidak dapat dibatalkan.
+                Anda akan menghapus <strong className="text-slate-900">{selectedIds.length} butir soal</strong> terpilih secara permanen dari Bank Soal. Tindakan ini tidak dapat dibatalkan.
               </p>
 
               <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">

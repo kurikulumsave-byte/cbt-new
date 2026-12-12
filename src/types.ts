@@ -89,6 +89,17 @@ export interface Pengaturan {
   gelombangJedaMenit?: number;
   gelombangJumlah?: number;
   gelombangOffsetJenjangMenit?: number;
+  // Pengaturan 2 Sesi (Login, Muat Soal & Kirim Jawaban)
+  sesiModeAktif?: boolean;
+  sesiPembagian?: 'otomatis' | 'kelas';
+  sesi1Kelas?: string[];
+  sesiKontrolMode?: 'manual' | 'jadwal';
+  sesiAktifManual?: '1' | '2' | 'semua';
+  sesi1JamMulai?: string;
+  sesi1JamSelesai?: string;
+  sesi2JamMulai?: string;
+  sesi2JamSelesai?: string;
+  antreanMuatDanKirimDetik?: number;
 }
 
 export interface TingkatKelas {

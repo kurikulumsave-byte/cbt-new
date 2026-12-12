@@ -1,0 +1,56 @@
+Options -Indexes
+DirectoryIndex index.html index.php
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # Teruskan header Authorization ke PHP di Apache/CGI/PHP-FPM
+  RewriteCond %{HTTP:Authorization} .
+  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+  # Blokir akses langsung ke config.php, helpers.php, dan schema.sql
+  RewriteRule ^api/config\.php$ - [F,L]
+  RewriteRule ^api/helpers\.php$ - [F,L]
+  RewriteRule ^api/schema\.sql$ - [F,L]
+  RewriteRule ^schema\.sql$ - [F,L]
+
+  # Izinkan setup.php diakses langsung saat instalasi awal
+  RewriteRule ^setup\.php$ - [L]
+
+  # Cegah loop rewrite saat sudah mengarah ke api/index.php
+  RewriteRule ^api/index\.php$ - [L]
+
+  # Arahkan seluruh request /api/... ke router PHP api/index.php
+  RewriteRule ^api/(.*)$ api/index.php?_route=$1 [QSA,L]
+
+  # Biarkan file atau folder statis yang benar-benar ada diakses langsung
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # Arahkan rute SPA lainnya ke index.html
+  RewriteRule ^ index.html [L]
+</IfModule>
+
+<FilesMatch "^(config\.php|schema\.sql)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+<IfModule mod_headers.c>
+  <FilesMatch "^index\.html$">
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+  </FilesMatch>
+  <FilesMatch "\.(js|css|png|jpg|jpeg|gif|svg|woff2?)$">
+    Header set Cache-Control "public, max-age=2592000"
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/plain text/css application/javascript text/javascript application/json image/svg+xml
+</IfModule>

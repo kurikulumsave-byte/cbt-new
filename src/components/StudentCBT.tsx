@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { Siswa, Soal, MataPelajaran } from '../types';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveApiUrl } from '../utils/api';
 import { isWebCryptoAvailable, sha256Hex } from '../utils/cryptoTransport';
 import { toPlainReadableMath } from '../utils/mathRender';
 import { MathContent } from './MathContent';
@@ -143,6 +143,7 @@ interface StudentCBTProps {
   antiKecuranganAktif?: boolean;
   layarPenuhAktif?: boolean;
   autoSubmitExit?: boolean;
+  submitSpreadMaxSec?: number;
 }
 
 function getEssayText(raw: any): string {
@@ -157,7 +158,9 @@ function getEssayImageSrc(raw: any, localPreview?: string): string {
   if (localPreview) return localPreview;
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     if (typeof raw.imageData === 'string' && raw.imageData) return raw.imageData;
-    if (typeof raw.imageUrl === 'string' && raw.imageUrl) return raw.imageUrl;
+    if (typeof raw.imageUrl === 'string' && raw.imageUrl) {
+      return raw.imageUrl.startsWith('/') ? resolveApiUrl(raw.imageUrl) : raw.imageUrl;
+    }
   }
   return '';
 }
@@ -209,8 +212,20 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
   namaSekolah,
   antiKecuranganAktif,
   layarPenuhAktif,
-  autoSubmitExit
+  autoSubmitExit,
+  submitSpreadMaxSec = 0
 }) => {
+  const getStaggeredSubmitDelayMs = (minFallbackMs = 0): number => {
+    const capMs = Math.min(30000, Math.max(minFallbackMs, Math.round((submitSpreadMaxSec || 0) * 1000)));
+    if (capMs <= 0) return 0;
+    const digits = String(siswa.NIS || '').replace(/\D/g, '');
+    const lastDigit = digits ? parseInt(digits[digits.length - 1], 10) : 0;
+    const half = Math.max(250, Math.floor(capMs / 2));
+    if (lastDigit % 2 === 0) {
+      return 150 + Math.floor(Math.random() * half);
+    }
+    return half + Math.floor(Math.random() * Math.max(250, capMs - half));
+  };
   const draftStorageKey = `cbt_draft_${siswa.NIS}_${mapel.id}`;
 
   const [questions] = useState<Soal[]>(initialQuestions);
@@ -303,7 +318,8 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
   const [cameraError, setCameraError] = useState('');
   const [zoomPhotoSrc, setZoomPhotoSrc] = useState<string | null>(null);
 
-  const activeQuestion = questions[currentIndex];
+  const safeIndex = questions.length > 0 ? Math.min(Math.max(0, currentIndex), questions.length - 1) : 0;
+  const activeQuestion = questions[safeIndex];
   const isSubmittingRef = useRef(false);
   const dirtyRef = useRef(false);
   const progressDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -670,7 +686,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
     const unsubWs = realtimeClient.subscribe((ev) => {
       if (ev.type === 'exam:closed' && ev.mapelId === mapel.id) {
         if (!wsSubmitTimer && !isSubmittingRef.current) {
-          const spreadMs = 500 + Math.floor(Math.random() * 7500);
+          const spreadMs = getStaggeredSubmitDelayMs(7500);
           handleAutoSubmit(
             'schedule_closed',
             'Jadwal ujian telah ditutup/dinonaktifkan oleh pengawas. Jawaban yang sudah dikerjakan otomatis dikirim dan tetap dinilai!',
@@ -683,7 +699,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
         if (ev.mapelId === mapel.id && ev.aktif === true) return;
         if (ev.mapelId === mapel.id && ev.aktif === false) {
           if (!wsSubmitTimer && !isSubmittingRef.current) {
-            const spreadMs = 500 + Math.floor(Math.random() * 7500);
+            const spreadMs = getStaggeredSubmitDelayMs(7500);
             handleAutoSubmit(
               'schedule_closed',
               'Jadwal ujian berakhir. Jawaban Anda yang sudah terisi otomatis dikirim dan dinilai!',
@@ -706,7 +722,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
                   await handleAutoSubmit(
                     'schedule_closed',
                     'Jadwal ujian berakhir. Jawaban Anda yang sudah terisi otomatis dikirim dan dinilai!',
-                    300 + Math.floor(Math.random() * 3000)
+                    getStaggeredSubmitDelayMs(3500)
                   );
                 }
               }
@@ -725,7 +741,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
         const syncedNowMs = Date.now() + serverOffsetMsRef.current;
         if (endMs && syncedNowMs >= endMs) {
           clearInterval(timer);
-          const spreadMs = 500 + Math.floor(Math.random() * 7500);
+          const spreadMs = getStaggeredSubmitDelayMs(7500);
           handleAutoSubmit(
             'schedule_closed',
             'Batas waktu jadwal ujian telah berakhir. Jawaban Anda otomatis dikirim dan dinilai!',
@@ -738,7 +754,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
       setSisaWaktu((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
-          const spreadMs = 500 + Math.floor(Math.random() * 4500);
+          const spreadMs = getStaggeredSubmitDelayMs(4500);
           handleAutoSubmit(
             'kehabisan_waktu',
             'Waktu pengerjaan telah habis! Jawaban yang sudah Anda kerjakan dikirim otomatis dan dinilai.',
@@ -1188,6 +1204,23 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
         ? 'text-lg sm:text-xl leading-relaxed'
         : 'text-base sm:text-[17px] leading-relaxed';
 
+  if (!activeQuestion) {
+    return (
+      <div className="fixed inset-0 bg-slate-100 flex items-center justify-center p-6 z-40">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 max-w-sm w-full text-center space-y-3">
+          <p className="text-sm font-bold text-slate-800">Soal belum siap ditampilkan.</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer"
+          >
+            Muat Ulang Halaman
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 bg-slate-100 flex flex-col z-40 overflow-hidden select-none">
       {/* Sleek Modern Exam Header */}
@@ -1394,7 +1427,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
           <div className="bg-slate-50/80 border-b border-slate-200 px-5 py-3 flex flex-wrap justify-between items-center gap-2 shrink-0">
             <div className="flex items-center gap-3 tabular-nums">
               <span className="text-xs sm:text-sm font-bold text-slate-800">
-                Soal <strong className="text-blue-600 font-display text-base">{currentIndex + 1}</strong> /{' '}
+                Soal <strong className="text-blue-600 font-display text-base">{safeIndex + 1}</strong> /{' '}
                 {questions.length}
               </span>
               <span className="text-slate-300">|</span>
@@ -1425,7 +1458,7 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 inline-block max-w-xl overflow-hidden">
                 <img
                   src={activeQuestion.image}
-                  alt={`Ilustrasi Soal ${currentIndex + 1}`}
+                  alt={`Ilustrasi Soal ${safeIndex + 1}`}
                   className="max-h-72 object-contain rounded-lg"
                 />
               </div>
@@ -1798,8 +1831,8 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
             <button
               id="btn-cbt-prev"
               type="button"
-              onClick={() => setCurrentIndex((prev) => Math.max(0, prev - 1))}
-              disabled={currentIndex === 0}
+              onClick={() => setCurrentIndex(Math.max(0, safeIndex - 1))}
+              disabled={safeIndex === 0}
               className="flex items-center gap-1.5 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:hover:bg-white text-slate-700 border border-slate-200 px-4 py-2.5 rounded-xl font-semibold text-xs transition cursor-pointer whitespace-nowrap"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -1810,15 +1843,15 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
               id="btn-cbt-next"
               type="button"
               onClick={() => {
-                if (currentIndex < questions.length - 1) {
-                  setCurrentIndex((prev) => prev + 1);
+                if (safeIndex < questions.length - 1) {
+                  setCurrentIndex(safeIndex + 1);
                 } else {
                   handleManualSubmit();
                 }
               }}
               className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl font-bold text-xs shadow-xs transition cursor-pointer whitespace-nowrap"
             >
-              <span>{currentIndex === questions.length - 1 ? 'Selesai Ujian' : 'Selanjutnya'}</span>
+              <span>{safeIndex === questions.length - 1 ? 'Selesai Ujian' : 'Selanjutnya'}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
@@ -1954,7 +1987,12 @@ export const StudentCBT: React.FC<StudentCBTProps> = ({
                 id="student-submit-confirm"
                 type="button"
                 onClick={async () => {
-                  await handleAutoSubmit('selesai');
+                  const spreadMs = getStaggeredSubmitDelayMs(0);
+                  await handleAutoSubmit(
+                    'selesai',
+                    spreadMs > 0 ? 'Mengumpulkan jawaban secara bertahap agar server tetap ringan...' : undefined,
+                    spreadMs
+                  );
                 }}
                 className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition shadow-xs cursor-pointer"
               >

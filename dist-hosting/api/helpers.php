@@ -39,6 +39,95 @@ function cbt_pdo(array $cfg): PDO {
   return $pdo;
 }
 
+function cbt_ensure_schema(PDO $pdo): void {
+  $statements = [
+    "CREATE TABLE IF NOT EXISTS `config` (
+      `id` INT NOT NULL PRIMARY KEY DEFAULT 1,
+      `nama_sekolah` VARCHAR(255) NOT NULL DEFAULT 'SMK NEGERI INDONESIA',
+      `judul_kegiatan` VARCHAR(255) NOT NULL DEFAULT 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT',
+      `logo_id` LONGTEXT NULL,
+      `anti_cheat` VARCHAR(16) NOT NULL DEFAULT 'On',
+      `fullscreen` VARCHAR(16) NOT NULL DEFAULT 'On',
+      `tampil_nilai` VARCHAR(16) NOT NULL DEFAULT 'Off',
+      `auto_submit_exit` VARCHAR(16) NOT NULL DEFAULT 'Off',
+      `staff_creds_json` LONGTEXT NULL,
+      `meta_json` LONGTEXT NULL,
+      `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    "INSERT IGNORE INTO `config` (`id`, `nama_sekolah`, `judul_kegiatan`, `anti_cheat`, `fullscreen`, `tampil_nilai`, `auto_submit_exit`)
+     VALUES (1, 'SMK NEGERI INDONESIA', 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT', 'On', 'On', 'Off', 'Off')",
+    "CREATE TABLE IF NOT EXISTS `siswa` (
+      `nis` VARCHAR(64) NOT NULL PRIMARY KEY,
+      `nama` VARCHAR(255) NOT NULL,
+      `kelas` VARCHAR(64) NOT NULL DEFAULT '',
+      `tingkat` VARCHAR(16) NOT NULL DEFAULT '10',
+      `konsentrasi` VARCHAR(128) NOT NULL DEFAULT 'Umum',
+      `password` VARCHAR(255) NOT NULL DEFAULT '',
+      `status_blokir` VARCHAR(64) NOT NULL DEFAULT '',
+      `pelanggaran` INT NOT NULL DEFAULT 0,
+      `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX `idx_siswa_tingkat_kelas` (`tingkat`, `kelas`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    "CREATE TABLE IF NOT EXISTS `mapel` (
+      `id_mapel` VARCHAR(64) NOT NULL PRIMARY KEY,
+      `nama_mapel` VARCHAR(255) NOT NULL,
+      `tingkat` VARCHAR(16) NOT NULL DEFAULT '10',
+      `status_aktif` VARCHAR(32) NOT NULL DEFAULT 'Tidak Aktif',
+      `jadwal` VARCHAR(64) NOT NULL DEFAULT '',
+      `jadwal_selesai` VARCHAR(64) NOT NULL DEFAULT '',
+      `auto_jadwal` VARCHAR(32) NOT NULL DEFAULT 'Otomatis',
+      `durasi` INT NOT NULL DEFAULT 60,
+      `acak_soal` VARCHAR(16) NOT NULL DEFAULT 'Urut',
+      `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX `idx_mapel_tingkat_aktif` (`tingkat`, `status_aktif`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    "CREATE TABLE IF NOT EXISTS `soal` (
+      `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      `no_urut` INT NOT NULL DEFAULT 1,
+      `id_mapel` VARCHAR(64) NOT NULL,
+      `tingkat` VARCHAR(16) NOT NULL DEFAULT '10',
+      `tipe` VARCHAR(64) NOT NULL DEFAULT 'Pilihan Ganda',
+      `pertanyaan` LONGTEXT NOT NULL,
+      `opsi` LONGTEXT NULL,
+      `kunci` LONGTEXT NULL,
+      `bobot` DOUBLE NOT NULL DEFAULT 1,
+      `gambar` LONGTEXT NULL,
+      `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX `idx_soal_mapel_urut` (`id_mapel`, `no_urut`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    "CREATE TABLE IF NOT EXISTS `sesi_ujian` (
+      `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      `nis` VARCHAR(64) NOT NULL,
+      `id_mapel` VARCHAR(64) NOT NULL,
+      `status` VARCHAR(64) NOT NULL DEFAULT 'Sedang Mengerjakan',
+      `waktu_mulai` VARCHAR(64) NOT NULL,
+      `waktu_selesai` VARCHAR(64) NULL,
+      `jawaban_draft` LONGTEXT NULL,
+      `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY `uq_sesi_nis_mapel` (`nis`, `id_mapel`),
+      INDEX `idx_sesi_status` (`status`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    "CREATE TABLE IF NOT EXISTS `hasil` (
+      `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      `nis` VARCHAR(64) NOT NULL,
+      `nama` VARCHAR(255) NOT NULL DEFAULT '',
+      `kelas` VARCHAR(64) NOT NULL DEFAULT '',
+      `tingkat` VARCHAR(16) NOT NULL DEFAULT '10',
+      `id_mapel` VARCHAR(64) NOT NULL,
+      `skor` INT NOT NULL DEFAULT 0,
+      `waktu_selesai` VARCHAR(64) NOT NULL,
+      `jawaban_detail` LONGTEXT NULL,
+      `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY `uq_hasil_nis_mapel` (`nis`, `id_mapel`),
+      INDEX `idx_hasil_mapel` (`id_mapel`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  ];
+  foreach ($statements as $sql) {
+    $pdo->exec($sql);
+  }
+}
+
 function cbt_b64u_encode(string $raw): string {
   return rtrim(strtr(base64_encode($raw), '+/', '-_'), '=');
 }
@@ -156,8 +245,230 @@ function cbt_sync_auto_schedules(PDO $pdo): void {
   }
 }
 
-function cbt_map_config(array $row): array {
+function cbt_default_session_split(): array {
   return [
+    'sesiModeAktif' => false,
+    'sesiPembagian' => 'otomatis',
+    'sesi1Kelas' => [],
+    'sesiKontrolMode' => 'manual',
+    'sesiAktifManual' => '1',
+    'sesi1JamMulai' => '07:30',
+    'sesi1JamSelesai' => '09:30',
+    'sesi2JamMulai' => '10:00',
+    'sesi2JamSelesai' => '12:00',
+    'antreanMuatDanKirimDetik' => 10
+  ];
+}
+
+function cbt_clean_hhmm(?string $val, string $fallback): string {
+  $s = trim((string)$val);
+  if (preg_match('/^([01]?\d|2[0-3]):([0-5]\d)$/', $s, $m)) {
+    return str_pad($m[1], 2, '0', STR_PAD_LEFT) . ':' . $m[2];
+  }
+  return $fallback;
+}
+
+function cbt_normalize_session_split(?array $raw): array {
+  $def = cbt_default_session_split();
+  if (!is_array($raw)) return $def;
+
+  $pembagian = (($raw['sesiPembagian'] ?? '') === 'kelas') ? 'kelas' : 'otomatis';
+  $kontrol = (($raw['sesiKontrolMode'] ?? '') === 'jadwal') ? 'jadwal' : 'manual';
+  $manualRaw = (string)($raw['sesiAktifManual'] ?? '1');
+  $manual = in_array($manualRaw, ['1', '2', 'semua'], true) ? $manualRaw : '1';
+
+  $kelasList = [];
+  if (is_array($raw['sesi1Kelas'] ?? null)) {
+    $seen = [];
+    foreach ($raw['sesi1Kelas'] as $k) {
+      $ck = trim((string)$k);
+      if ($ck !== '' && !isset($seen[strtolower($ck)])) {
+        $seen[strtolower($ck)] = true;
+        $kelasList[] = $ck;
+      }
+    }
+  }
+
+  $antrean = isset($raw['antreanMuatDanKirimDetik'])
+    ? max(0, min(30, (int)$raw['antreanMuatDanKirimDetik']))
+    : $def['antreanMuatDanKirimDetik'];
+
+  return [
+    'sesiModeAktif' => !empty($raw['sesiModeAktif']),
+    'sesiPembagian' => $pembagian,
+    'sesi1Kelas' => $kelasList,
+    'sesiKontrolMode' => $kontrol,
+    'sesiAktifManual' => $manual,
+    'sesi1JamMulai' => cbt_clean_hhmm($raw['sesi1JamMulai'] ?? null, $def['sesi1JamMulai']),
+    'sesi1JamSelesai' => cbt_clean_hhmm($raw['sesi1JamSelesai'] ?? null, $def['sesi1JamSelesai']),
+    'sesi2JamMulai' => cbt_clean_hhmm($raw['sesi2JamMulai'] ?? null, $def['sesi2JamMulai']),
+    'sesi2JamSelesai' => cbt_clean_hhmm($raw['sesi2JamSelesai'] ?? null, $def['sesi2JamSelesai']),
+    'antreanMuatDanKirimDetik' => $antrean
+  ];
+}
+
+function cbt_get_session_split_from_row(?array $row): array {
+  $meta = ($row && !empty($row['meta_json'])) ? json_decode((string)$row['meta_json'], true) : [];
+  if (!is_array($meta)) $meta = [];
+  $raw = isset($meta['sessionSplit']) && is_array($meta['sessionSplit']) ? $meta['sessionSplit'] : [];
+  return cbt_normalize_session_split($raw);
+}
+
+function cbt_hhmm_to_minutes(string $hhmm, int $fallback): int {
+  if (preg_match('/^(\d{2}):(\d{2})$/', trim($hhmm), $m)) {
+    return ((int)$m[1] * 60) + (int)$m[2];
+  }
+  return $fallback;
+}
+
+function cbt_resolve_student_session_access(PDO $pdo, array $cfgData, array $siswaRow): array {
+  $ss = cbt_normalize_session_split($cfgData);
+  $nis = (string)($siswaRow['nis'] ?? '');
+  $kelas = trim((string)($siswaRow['kelas'] ?? ''));
+
+  // Hitung apakah siswa masuk Sesi 1 atau Sesi 2
+  $sessionNumber = 1;
+  if ($ss['sesiPembagian'] === 'kelas' && count($ss['sesi1Kelas']) > 0) {
+    $lowerS1 = array_map('strtolower', $ss['sesi1Kelas']);
+    $sessionNumber = ($kelas !== '' && in_array(strtolower($kelas), $lowerS1, true)) ? 1 : 2;
+  } else {
+    $kelasRows = $pdo->query("SELECT DISTINCT kelas FROM siswa WHERE kelas IS NOT NULL AND kelas <> ''")->fetchAll(PDO::FETCH_COLUMN);
+    $uniqueClasses = [];
+    foreach ($kelasRows as $kr) {
+      $ck = trim((string)$kr);
+      if ($ck !== '') $uniqueClasses[] = $ck;
+    }
+    $uniqueClasses = array_values(array_unique($uniqueClasses));
+    natcasesort($uniqueClasses);
+    $uniqueClasses = array_values($uniqueClasses);
+
+    if (count($uniqueClasses) >= 2 && $kelas !== '') {
+      $half = (int)ceil(count($uniqueClasses) / 2);
+      $idx = array_search($kelas, $uniqueClasses, true);
+      if ($idx === false) {
+        foreach ($uniqueClasses as $i => $uc) {
+          if (strcasecmp($uc, $kelas) === 0) {
+            $idx = $i;
+            break;
+          }
+        }
+      }
+      $sessionNumber = ($idx !== false && $idx >= $half) ? 2 : 1;
+    } else {
+      $nisRows = $pdo->query("SELECT nis FROM siswa ORDER BY nis ASC")->fetchAll(PDO::FETCH_COLUMN);
+      $totalNis = count($nisRows);
+      if ($totalNis >= 2) {
+        $halfNis = (int)ceil($totalNis / 2);
+        $nisIdx = array_search($nis, array_map('strval', $nisRows), true);
+        $sessionNumber = ($nisIdx !== false && $nisIdx >= $halfNis) ? 2 : 1;
+      }
+    }
+  }
+
+  $myWindow = $sessionNumber === 1
+    ? ($ss['sesi1JamMulai'] . ' - ' . $ss['sesi1JamSelesai'] . ' WIB')
+    : ($ss['sesi2JamMulai'] . ' - ' . $ss['sesi2JamSelesai'] . ' WIB');
+
+  if (!$ss['sesiModeAktif']) {
+    return [
+      'sesiModeAktif' => false,
+      'sessionNumber' => $sessionNumber,
+      'allowed' => true,
+      'activeLabel' => 'Semua Sesi',
+      'windowLabel' => 'Tanpa Pembatasan Sesi',
+      'reason' => ''
+    ];
+  }
+
+  if ($ss['sesiKontrolMode'] === 'manual') {
+    $manual = $ss['sesiAktifManual'];
+    if ($manual === 'semua') {
+      return [
+        'sesiModeAktif' => true,
+        'sessionNumber' => $sessionNumber,
+        'allowed' => true,
+        'activeLabel' => 'Sesi 1 & 2 Dibuka',
+        'windowLabel' => $myWindow,
+        'reason' => ''
+      ];
+    }
+    $activeNum = $manual === '2' ? 2 : 1;
+    $allowed = ($sessionNumber === $activeNum);
+    return [
+      'sesiModeAktif' => true,
+      'sessionNumber' => $sessionNumber,
+      'allowed' => $allowed,
+      'activeLabel' => 'Sesi ' . $activeNum . ' Aktif',
+      'windowLabel' => $myWindow,
+      'reason' => $allowed
+        ? ''
+        : "Saat ini ujian sedang dibuka khusus Sesi {$activeNum}. Akun Anda (Kelas {$kelas}) terdaftar di Sesi {$sessionNumber}. Silakan login kembali saat Sesi {$sessionNumber} dibuka oleh proktor."
+    ];
+  }
+
+  // Mode Jadwal WIB otomatis
+  $nowMins = ((int)date('G') * 60) + (int)date('i');
+  $nowClock = date('H:i');
+
+  $s1Start = cbt_hhmm_to_minutes($ss['sesi1JamMulai'], 450);
+  $s1End = cbt_hhmm_to_minutes($ss['sesi1JamSelesai'], 570);
+  $s2Start = cbt_hhmm_to_minutes($ss['sesi2JamMulai'], 600);
+  $s2End = cbt_hhmm_to_minutes($ss['sesi2JamSelesai'], 720);
+
+  $inS1 = ($s1End >= $s1Start) ? ($nowMins >= $s1Start && $nowMins <= $s1End) : ($nowMins >= $s1Start || $nowMins <= $s1End);
+  $inS2 = ($s2End >= $s2Start) ? ($nowMins >= $s2Start && $nowMins <= $s2End) : ($nowMins >= $s2Start || $nowMins <= $s2End);
+
+  $activeLabel = ($inS1 && $inS2)
+    ? 'Sesi 1 & 2 Berjalan'
+    : ($inS1 ? 'Jadwal Sesi 1 Aktif' : ($inS2 ? 'Jadwal Sesi 2 Aktif' : 'Di Luar Jam Sesi'));
+
+  $allowed = ($sessionNumber === 1) ? $inS1 : $inS2;
+  return [
+    'sesiModeAktif' => true,
+    'sessionNumber' => $sessionNumber,
+    'allowed' => $allowed,
+    'activeLabel' => $activeLabel,
+    'windowLabel' => $myWindow,
+    'reason' => $allowed
+      ? ''
+      : "Akun Anda (Kelas {$kelas}) terdaftar pada Sesi {$sessionNumber} (jadwal {$myWindow}). Saat ini pukul {$nowClock} WIB sehingga akses login & muat soal Sesi {$sessionNumber} belum dibuka atau sudah selesai."
+  ];
+}
+
+function cbt_measure_dir_stats(string $dir, array $excludeSubdirs = []): array {
+  $bytes = 0;
+  $files = 0;
+  if (!is_dir($dir)) return ['bytes' => 0, 'files' => 0];
+
+  $normExcludes = [];
+  foreach ($excludeSubdirs as $ex) {
+    $normExcludes[] = rtrim(str_replace('\\', '/', $ex), '/');
+  }
+
+  $it = new RecursiveIteratorIterator(
+    new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS),
+    RecursiveIteratorIterator::SELF_FIRST
+  );
+  foreach ($it as $fileInfo) {
+    if (!$fileInfo->isFile()) continue;
+    $path = str_replace('\\', '/', $fileInfo->getPathname());
+    $skip = false;
+    foreach ($normExcludes as $ex) {
+      if ($ex !== '' && (strpos($path, $ex . '/') === 0 || $path === $ex)) {
+        $skip = true;
+        break;
+      }
+    }
+    if ($skip) continue;
+    $bytes += (int)$fileInfo->getSize();
+    $files++;
+  }
+  return ['bytes' => $bytes, 'files' => $files];
+}
+
+function cbt_map_config(array $row): array {
+  $ss = cbt_get_session_split_from_row($row);
+  return array_merge([
     'namaSekolah' => $row['nama_sekolah'] ?: 'SMK NEGERI INDONESIA',
     'judulKegiatan' => $row['judul_kegiatan'] ?: 'ASESMEN SUMATIF AKHIR SEMESTER BERBASIS CBT',
     'logoSekolah' => $row['logo_id'] ?: '',
@@ -165,7 +476,7 @@ function cbt_map_config(array $row): array {
     'layarPenuhAktif' => strtolower((string)($row['fullscreen'] ?? 'On')) === 'on',
     'tampilNilai' => strtolower((string)($row['tampil_nilai'] ?? 'Off')) === 'on',
     'autoSubmitExit' => strtolower((string)($row['auto_submit_exit'] ?? 'Off')) === 'on'
-  ];
+  ], $ss);
 }
 
 function cbt_map_siswa(array $row): array {
@@ -539,6 +850,102 @@ function cbt_calculate_score(array $questions, array $studentAnswers): int {
   return $maxWeight > 0 ? (int)round(($totalScore / $maxWeight) * 100) : 100;
 }
 
+function cbt_safe_essay_part(string $s): string {
+  $clean = substr(preg_replace('/[^A-Za-z0-9_-]/', '_', $s), 0, 48);
+  return $clean !== '' ? $clean : 'item';
+}
+
+function cbt_delete_essay_files(?array $mapelIds = null, ?array $nisList = null, ?array $soalIds = null, ?array $pairs = null): int {
+  $dir = dirname(__DIR__) . '/uploads/essay';
+  if (!is_dir($dir)) {
+    return 0;
+  }
+  $files = glob($dir . '/*') ?: [];
+  if (!$files) {
+    return 0;
+  }
+
+  $deleteAll = ($mapelIds === null && $nisList === null && $soalIds === null && $pairs === null);
+
+  $mapelSet = null;
+  if ($mapelIds !== null) {
+    $mapelSet = [];
+    foreach ($mapelIds as $m) {
+      $mapelSet[cbt_safe_essay_part((string)$m)] = true;
+    }
+  }
+
+  $nisSet = null;
+  if ($nisList !== null) {
+    $nisSet = [];
+    foreach ($nisList as $n) {
+      $nisSet[cbt_safe_essay_part((string)$n)] = true;
+    }
+  }
+
+  $soalPrefixes = null;
+  if ($soalIds !== null) {
+    $soalPrefixes = [];
+    foreach ($soalIds as $sid) {
+      $soalPrefixes[] = cbt_safe_essay_part((string)$sid);
+    }
+  }
+
+  $pairSet = null;
+  if ($pairs !== null) {
+    $pairSet = [];
+    foreach ($pairs as $pair) {
+      $pNis = cbt_safe_essay_part((string)($pair[0] ?? ''));
+      $pMapel = cbt_safe_essay_part((string)($pair[1] ?? ''));
+      $pairSet[$pMapel . '::' . $pNis] = true;
+    }
+  }
+
+  $deleted = 0;
+  foreach ($files as $f) {
+    if (!is_file($f)) continue;
+    $base = basename($f);
+    if ($base === '.htaccess' || $base === 'index.html') continue;
+
+    if ($deleteAll) {
+      if (@unlink($f)) $deleted++;
+      continue;
+    }
+
+    $parts = explode('.', $base);
+    if (count($parts) < 4) continue;
+    $fMapel = $parts[0];
+    $fNis = $parts[1];
+    $fSoalPart = $parts[2];
+
+    if ($pairSet !== null && !isset($pairSet[$fMapel . '::' . $fNis])) {
+      continue;
+    }
+    if ($mapelSet !== null && !isset($mapelSet[$fMapel])) {
+      continue;
+    }
+    if ($nisSet !== null && !isset($nisSet[$fNis])) {
+      continue;
+    }
+    if ($soalPrefixes !== null) {
+      $matchedSoal = false;
+      foreach ($soalPrefixes as $sp) {
+        if ($fSoalPart === $sp || strpos($fSoalPart, $sp . '_') === 0) {
+          $matchedSoal = true;
+          break;
+        }
+      }
+      if (!$matchedSoal) continue;
+    }
+
+    if (@unlink($f)) {
+      $deleted++;
+    }
+  }
+
+  return $deleted;
+}
+
 function cbt_save_essay_image_data(string $nis, string $mapelId, string $soalId, string $rawData): ?array {
   if (!preg_match('/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+\/=]+)$/i', trim($rawData), $m)) {
     return null;
@@ -549,10 +956,13 @@ function cbt_save_essay_image_data(string $nis, string $mapelId, string $soalId,
   if ($bin === false || strlen($bin) === 0 || strlen($bin) > 3 * 1024 * 1024) {
     return null;
   }
-  $safe = fn($s) => substr(preg_replace('/[^A-Za-z0-9_-]/', '_', $s), 0, 48) ?: 'item';
-  $pMapel = $safe($mapelId);
-  $pNis = $safe($nis);
-  $pSoal = $safe($soalId);
+  $pMapel = cbt_safe_essay_part($mapelId);
+  $pNis = cbt_safe_essay_part($nis);
+  $pSoal = cbt_safe_essay_part($soalId);
+
+  // Hapus file foto lama untuk soal yang sama agar tidak menumpuk di hosting
+  cbt_delete_essay_files([$mapelId], [$nis], [$soalId]);
+
   $filePart = $pSoal . '_' . round(microtime(true) * 1000) . '_' . bin2hex(random_bytes(4));
   $imageId = "{$pMapel}.{$pNis}.{$filePart}.{$ext}";
 
@@ -733,3 +1143,97 @@ function cbt_verify_guru(array $creds, string $user, string $pass): bool {
   }
   return hash_equals($creds['guruPasswordPlain'], $pass);
 }
+
+function cbt_default_master_tingkat(): array {
+  return [
+    ['id_tingkat' => '10', 'nama_tingkat' => 'Kelas X (10)', 'urutan' => 1, 'status' => 'Aktif'],
+    ['id_tingkat' => '11', 'nama_tingkat' => 'Kelas XI (11)', 'urutan' => 2, 'status' => 'Aktif'],
+    ['id_tingkat' => '12', 'nama_tingkat' => 'Kelas XII (12)', 'urutan' => 3, 'status' => 'Aktif']
+  ];
+}
+
+function cbt_get_tingkat_preset(string $preset): array {
+  switch ($preset) {
+    case 'smk4':
+      return [
+        ['id_tingkat' => '10', 'nama_tingkat' => 'Kelas X (10)', 'urutan' => 1, 'status' => 'Aktif'],
+        ['id_tingkat' => '11', 'nama_tingkat' => 'Kelas XI (11)', 'urutan' => 2, 'status' => 'Aktif'],
+        ['id_tingkat' => '12', 'nama_tingkat' => 'Kelas XII (12)', 'urutan' => 3, 'status' => 'Aktif'],
+        ['id_tingkat' => '13', 'nama_tingkat' => 'Kelas XIII (13)', 'urutan' => 4, 'status' => 'Aktif']
+      ];
+    case 'smp':
+      return [
+        ['id_tingkat' => '7', 'nama_tingkat' => 'Kelas VII (7)', 'urutan' => 1, 'status' => 'Aktif'],
+        ['id_tingkat' => '8', 'nama_tingkat' => 'Kelas VIII (8)', 'urutan' => 2, 'status' => 'Aktif'],
+        ['id_tingkat' => '9', 'nama_tingkat' => 'Kelas IX (9)', 'urutan' => 3, 'status' => 'Aktif']
+      ];
+    case 'sd':
+      return [
+        ['id_tingkat' => '1', 'nama_tingkat' => 'Kelas 1', 'urutan' => 1, 'status' => 'Aktif'],
+        ['id_tingkat' => '2', 'nama_tingkat' => 'Kelas 2', 'urutan' => 2, 'status' => 'Aktif'],
+        ['id_tingkat' => '3', 'nama_tingkat' => 'Kelas 3', 'urutan' => 3, 'status' => 'Aktif'],
+        ['id_tingkat' => '4', 'nama_tingkat' => 'Kelas 4', 'urutan' => 4, 'status' => 'Aktif'],
+        ['id_tingkat' => '5', 'nama_tingkat' => 'Kelas 5', 'urutan' => 5, 'status' => 'Aktif'],
+        ['id_tingkat' => '6', 'nama_tingkat' => 'Kelas 6', 'urutan' => 6, 'status' => 'Aktif']
+      ];
+    default:
+      return cbt_default_master_tingkat();
+  }
+}
+
+function cbt_normalize_master_tingkat($raw): array {
+  if (!is_array($raw) || count($raw) === 0) {
+    return cbt_default_master_tingkat();
+  }
+  $seen = [];
+  $out = [];
+  foreach ($raw as $idx => $item) {
+    if (!is_array($item)) continue;
+    $id = substr(trim((string)($item['id_tingkat'] ?? '')), 0, 16);
+    if ($id === '' || isset($seen[strtolower($id)])) continue;
+    $seen[strtolower($id)] = true;
+    $nama = trim((string)($item['nama_tingkat'] ?? ''));
+    if ($nama === '') $nama = 'Tingkat ' . $id;
+    $urutan = isset($item['urutan']) && is_numeric($item['urutan']) ? (int)$item['urutan'] : ($idx + 1);
+    $status = (strtolower(trim((string)($item['status'] ?? 'Aktif'))) === 'nonaktif') ? 'Nonaktif' : 'Aktif';
+    $out[] = [
+      'id_tingkat' => $id,
+      'nama_tingkat' => $nama,
+      'urutan' => max(1, $urutan),
+      'status' => $status
+    ];
+  }
+  if (count($out) === 0) {
+    return cbt_default_master_tingkat();
+  }
+  usort($out, function ($a, $b) {
+    if ($a['urutan'] !== $b['urutan']) return $a['urutan'] <=> $b['urutan'];
+    return strnatcasecmp($a['id_tingkat'], $b['id_tingkat']);
+  });
+  return array_values($out);
+}
+
+function cbt_get_master_tingkat(PDO $pdo): array {
+  $stmt = $pdo->query("SELECT meta_json FROM config WHERE id = 1 LIMIT 1");
+  $row = $stmt ? $stmt->fetch() : false;
+  $meta = ($row && !empty($row['meta_json'])) ? json_decode((string)$row['meta_json'], true) : [];
+  if (!is_array($meta) || empty($meta['masterTingkat'])) {
+    return cbt_default_master_tingkat();
+  }
+  return cbt_normalize_master_tingkat($meta['masterTingkat']);
+}
+
+function cbt_save_master_tingkat(PDO $pdo, array $list): array {
+  $normalized = cbt_normalize_master_tingkat($list);
+  $pdo->exec("INSERT IGNORE INTO config (id) VALUES (1)");
+  $stmt = $pdo->query("SELECT meta_json FROM config WHERE id = 1 LIMIT 1");
+  $row = $stmt ? $stmt->fetch() : false;
+  $meta = ($row && !empty($row['meta_json'])) ? json_decode((string)$row['meta_json'], true) : [];
+  if (!is_array($meta)) $meta = [];
+  $meta['masterTingkat'] = $normalized;
+  $metaJson = json_encode($meta, JSON_UNESCAPED_UNICODE);
+  $upd = $pdo->prepare("UPDATE config SET meta_json = ?, updated_at = NOW() WHERE id = 1");
+  $upd->execute([$metaJson]);
+  return $normalized;
+}
+
